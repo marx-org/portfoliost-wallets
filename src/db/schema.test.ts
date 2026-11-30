@@ -6,6 +6,9 @@ import {
   portfoliosSchema, portfolios, positions, positionPortfolios, portfolioTransactions,
   portfolioCashTransactions, portfolioCashTransactionLabels, shares, valueSnapshots,
   labels,
+  watchlists,
+  watchlistItems,
+  watchlistItemLabels,
 } from "./schema.js"
 import { insertPosition } from "../routes/test-utils.js"
 import { positionInPortfolio } from "./position-membership.js"
@@ -611,5 +614,32 @@ describe("#124 — portfolio_cash_transaction_labels documentation", () => {
 describe("#253/#258 — stock_chart_categories documentation", () => {
   it("documents the table and every one of its columns", async () => {
     await expectDocumented("stock_chart_categories", /categor/i)
+  })
+})
+
+describe("#138 — watchlist tables", () => {
+  it("rejects adding the same symbol twice to one watchlist (uq_watchlist_items_watchlist_symbol)", async () => {
+    const { db } = await createTestDb()
+    const [wl] = await db.insert(watchlists).values({ userId: "u", name: "Tech" }).returning()
+    await db.insert(watchlistItems).values({ watchlistId: wl.id, symbol: "SAP" })
+    await expect(
+      db.insert(watchlistItems).values({ watchlistId: wl.id, symbol: "SAP" }),
+    ).rejects.toThrow()
+  })
+
+  it("cascades a label delete into watchlist_item_labels (FK is cascade, not set null)", async () => {
+    const { db } = await createTestDb()
+    const [wl] = await db.insert(watchlists).values({ userId: "u", name: "Tech" }).returning()
+    const [item] = await db
+      .insert(watchlistItems)
+      .values({ watchlistId: wl.id, symbol: "SAP" })
+      .returning()
+    const [label] = await db.insert(labels).values({ userId: "u", name: "EU", color: "#112233" }).returning()
+    await db.insert(watchlistItemLabels).values({ itemId: item.id, labelId: label.id })
+
+    await db.delete(labels).where(eq(labels.id, label.id))
+
+    const remaining = await db.select().from(watchlistItemLabels)
+    expect(remaining).toEqual([])
   })
 })

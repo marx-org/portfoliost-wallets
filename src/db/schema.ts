@@ -945,3 +945,82 @@ export const stockChartCategories = portfoliosSchema.table(
     ),
   ],
 )
+
+/**
+ * A user-owned watchlist of instruments (Feature #291). Groups watchlist_items
+ * under a name; the owner (`user_id`) is the authorization boundary and the
+ * unique-name scope (uq_watchlists_user_name). No provider data is stored here.
+ */
+export const watchlists = portfoliosSchema.table(
+  "watchlists",
+  {
+    /** Watchlist primary key. */
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    /** Owner of the watchlist; the authorization boundary and the unique-name scope. */
+    userId: text("user_id").notNull(),
+    /** Watchlist name; unique per user (uq_watchlists_user_name). */
+    name: text("name").notNull(),
+    /** Optional free-text description. */
+    description: text("description"),
+    /** When the watchlist was created. */
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    /** When the watchlist was last modified. */
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("uq_watchlists_user_name").on(t.userId, t.name),
+    index("idx_watchlists_user").on(t.userId),
+  ],
+)
+
+/**
+ * An instrument entry in a watchlist (Feature #291). Symbol is stored in
+ * canonical form (upper-case, `.US` stripped) before insert; the server does
+ * not validate against a universe. Rows cascade on watchlist delete.
+ */
+export const watchlistItems = portfoliosSchema.table(
+  "watchlist_items",
+  {
+    /** Watchlist item primary key. */
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    /** Watchlist the item belongs to; cascades on watchlist delete. */
+    watchlistId: uuid("watchlist_id")
+      .notNull()
+      .references(() => watchlists.id, { onDelete: "cascade" }),
+    /** Canonical instrument symbol (upper-case, `.US` stripped). */
+    symbol: text("symbol").notNull(),
+    /** Display name of the instrument, when known. */
+    name: text("name"),
+    /** Instrument class, when known. */
+    assetType: text("asset_type"),
+    /** When the item was added to the watchlist. */
+    addedAt: timestamp("added_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("uq_watchlist_items_watchlist_symbol").on(t.watchlistId, t.symbol),
+    index("idx_watchlist_items_watchlist").on(t.watchlistId),
+  ],
+)
+
+/**
+ * Many-to-many join: label to watchlist item (D65, Feature #291). Written with
+ * replace semantics (D67/D68): the full label set for an item is cleared and
+ * re-inserted in one transaction. Rows cascade on item or label delete.
+ */
+export const watchlistItemLabels = portfoliosSchema.table(
+  "watchlist_item_labels",
+  {
+    /** Watchlist item the label attaches to; cascades on item delete. */
+    itemId: uuid("item_id")
+      .notNull()
+      .references(() => watchlistItems.id, { onDelete: "cascade" }),
+    /** Label being attached; cascades on label delete. */
+    labelId: uuid("label_id")
+      .notNull()
+      .references(() => labels.id, { onDelete: "cascade" }),
+  },
+  (t) => [
+    primaryKey({ columns: [t.itemId, t.labelId] }),
+    index("idx_watchlist_item_labels_label").on(t.labelId),
+  ],
+)
