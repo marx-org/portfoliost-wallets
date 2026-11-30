@@ -722,6 +722,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/instruments/{symbol}/dividend-research": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Instrument symbol, e.g. AAPL or AAPL.US */
+                symbol: components["parameters"]["symbol"];
+            };
+            cookie?: never;
+        };
+        /** Dividend research card (review-aware) */
+        get: operations["getDividendResearch"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/instruments/{symbol}/dividend-research/analysis": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Instrument symbol, e.g. AAPL or AAPL.US */
+                symbol: components["parameters"]["symbol"];
+            };
+            cookie?: never;
+        };
+        /** Dividend research analysis archive (cursor paginated) */
+        get: operations["getDividendResearchAnalysis"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/instruments/{symbol}/dividend-research/valuation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Instrument symbol, e.g. AAPL or AAPL.US */
+                symbol: components["parameters"]["symbol"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Original DCF/DDM/earnings/P-E/P-S scenario result (ephemeral) */
+        post: operations["calculateDividendValuation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/instruments/{symbol}/calendar": {
         parameters: {
             query?: never;
@@ -1971,7 +2031,8 @@ export interface paths {
         delete: operations["deleteWatchlist"];
         options?: never;
         head?: never;
-        patch?: never;
+        /** Rename or describe a watchlist */
+        patch: operations["updateWatchlist"];
         trace?: never;
     };
     "/watchlists/{id}/items": {
@@ -2009,6 +2070,27 @@ export interface paths {
         post?: never;
         /** Remove instrument from watchlist */
         delete: operations["removeWatchlistItem"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/watchlists/{id}/items/{symbol}/labels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["watchlistId"];
+                /** @description Instrument symbol, e.g. AAPL or AAPL.US */
+                symbol: components["parameters"]["symbol"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /** Set labels on a watchlist item (replace semantics) */
+        put: operations["replaceWatchlistItemLabels"];
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -3128,6 +3210,184 @@ export interface components {
                 convertedAmount?: number | null;
                 notes?: string | null;
             }[];
+        };
+        /**
+         * @description Availability of one dividend-research section. `partial` means some fields are present and others are not; `unavailable` means the section has no data; `not_applicable` means it does not apply to this instrument (e.g. a non-payer's dividend policy).
+         * @enum {string}
+         */
+        DividendSectionStatus: "available" | "partial" | "unavailable" | "not_applicable";
+        /** @description Where a value came from and when. `asOf` is the data date, `fetchedAt` the retrieval time, `reviewedAt` the authored review time; all are explicit so staleness is measured, never promised. */
+        DividendProvenance: {
+            sourceUrl?: string | null;
+            sourceLabel?: string | null;
+            methodologyVersion?: string | null;
+            /** Format: date-time */
+            asOf?: string | null;
+            /** Format: date-time */
+            fetchedAt?: string | null;
+            /** Format: date-time */
+            reviewedAt?: string | null;
+        };
+        /** @description An immutable, authored review. `id` is stable so a new filing never silently rewrites it. Section prose is per-locale; a missing locale is null (explicitly unavailable), never a fallback to the other language. */
+        DividendReview: {
+            id: string;
+            /** Format: date */
+            date?: string;
+            author?: string;
+            methodology?: string;
+            /** @enum {string} */
+            basis?: "TTM" | "forward";
+            methodologyVersion?: string;
+            sections?: {
+                [key: string]: {
+                    en?: string | null;
+                    pl?: string | null;
+                    sourceUrl?: string | null;
+                };
+            };
+        };
+        /** @description Period, currency and FX basis a dataset is expressed in. */
+        DividendCoverage: {
+            period?: string | null;
+            currency?: string | null;
+            currencySource?: components["schemas"]["CurrencySource"];
+            /** Format: date-time */
+            fxAsOf?: string | null;
+            fromYear?: number | null;
+            toYear?: number | null;
+            incompleteYear?: number | null;
+        };
+        DividendChartSeries: {
+            key: string;
+            label?: string;
+            /** @enum {string} */
+            unit: "money" | "percent" | "count";
+            data: (number | null)[];
+        };
+        DividendChart: {
+            id: string;
+            title?: string;
+            /** @enum {string} */
+            unit?: "money" | "percent" | "count";
+            categories: string[];
+            series: components["schemas"]["DividendChartSeries"][];
+            note?: string | null;
+        };
+        DividendKeyFigure: {
+            label: string;
+            value?: number | null;
+            unit?: string | null;
+            status: components["schemas"]["DividendSectionStatus"];
+        };
+        /** @description Analyst fair value, market price and multiples, kept separate from the authored safety/quality signal so an Overvalued conclusion and an Undervalued Weiss signal never overwrite each other. */
+        DividendValuationEvidence: {
+            analystFairValue?: number | null;
+            price?: number | null;
+            currency?: string | null;
+            pe?: number | null;
+            forwardPe?: number | null;
+            priceFcf?: number | null;
+            chowder?: number | null;
+            conclusion?: string | null;
+            safetyRating?: string | null;
+            safetyExplanation?: string | null;
+            qualityScore?: {
+                overall?: number | null;
+                components?: {
+                    label?: string;
+                    value?: number;
+                }[];
+            } | null;
+        };
+        /** @description The dividend-research card for one listing. `synthetic` is true only when the mock serves original virtual data; a production response never sets it. A missing review is an absent `review`, not a fabricated one. */
+        DividendResearchData: {
+            symbol: string;
+            listing?: string | null;
+            synthetic?: boolean;
+            sections?: {
+                key: string;
+                status: components["schemas"]["DividendSectionStatus"];
+            }[];
+            review?: components["schemas"]["DividendReview"];
+            coverage?: components["schemas"]["DividendCoverage"];
+            keyFigures?: components["schemas"]["DividendKeyFigure"][];
+            charts?: components["schemas"]["DividendChart"][];
+            valuation?: components["schemas"]["DividendValuationEvidence"];
+            provenance?: components["schemas"]["DividendProvenance"];
+        };
+        DividendResearchAnalysisItem: {
+            id: string;
+            /** Format: date */
+            date: string;
+            /** @enum {string} */
+            kind: "update" | "deep-dive" | "mention" | "note";
+            title: string;
+            sourceUrl?: string | null;
+            reviewVersion?: string | null;
+        };
+        DividendResearchAnalysisPage: {
+            items: components["schemas"]["DividendResearchAnalysisItem"][];
+            nextCursor?: string | null;
+            total?: number | null;
+        };
+        DividendForecastYear: {
+            year: number;
+            /** @enum {string} */
+            source: "actual" | "analyst" | "model" | "user-override";
+            revenue?: number | null;
+            netIncome?: number | null;
+            eps?: number | null;
+            margin?: number | null;
+        };
+        /** @description A source-labelled min/max multiple preset. `consensus` is never invented: when no consensus exists the preset is absent. */
+        DividendMultiplePreset: {
+            /** @enum {string} */
+            source: "historical" | "consensus" | "custom";
+            label?: string;
+            min?: number | null;
+            max?: number | null;
+            /** Format: date-time */
+            asOf?: string | null;
+        };
+        /** @description A read-only, ephemeral scenario request. The five models are distinct: cash-flow DCF, DDM, discounted-earnings proxy, earnings P/E and revenue P/S. `basis` is TTM, forward or revenue. No persistence. */
+        DividendValuationRequest: {
+            /** @enum {string} */
+            model: "dcf" | "ddm" | "earnings" | "pe" | "ps";
+            /** @enum {string} */
+            basis: "TTM" | "forward" | "revenue";
+            /** @enum {string} */
+            scenario: "optimistic" | "base" | "pessimistic";
+            perShareBaseline?: number;
+            horizon?: number;
+            stageGrowth?: number;
+            discountRate?: number;
+            /** @enum {string} */
+            terminalMode?: "multiple" | "growth";
+            terminalMultiple?: number | null;
+            terminalGrowth?: number | null;
+            presets?: components["schemas"]["DividendMultiplePreset"][];
+            forecast?: components["schemas"]["DividendForecastYear"][];
+        };
+        /** @description The independent model output. `upside` uses (value − price)/price and `marginOfSafety` uses (value − price)/value — different denominators, never interchanged. `cagr` is model price appreciation, not a dividend-inclusive total return. */
+        DividendValuationResult: {
+            /** @enum {string} */
+            model: "dcf" | "ddm" | "earnings" | "pe" | "ps";
+            /** @enum {string} */
+            scenario: "optimistic" | "base" | "pessimistic";
+            price?: number | null;
+            cagr?: number | null;
+            upside?: number | null;
+            marginOfSafety?: number | null;
+            presentValue?: number | null;
+            terminalValue?: number | null;
+            perShare?: number | null;
+            shareCount?: number | null;
+            components?: {
+                label?: string;
+                value?: number | null;
+            }[];
+            errors?: string[];
+            provenance?: components["schemas"]["DividendProvenance"];
         };
         CalendarData: {
             currency?: string;
@@ -4732,11 +4992,23 @@ export interface components {
             /** Format: uuid */
             id?: string;
             name?: string;
+            description?: string | null;
             /** Format: date-time */
             createdAt?: string;
             /** Format: date-time */
             updatedAt?: string;
-            items?: Record<string, never>[];
+            items?: components["schemas"]["WatchlistItem"][];
+        };
+        WatchlistItem: {
+            /** Format: uuid */
+            id: string;
+            /** @description Canonical form: upper-case, `.US` suffix stripped. */
+            symbol: string;
+            name?: string | null;
+            assetType?: string | null;
+            /** Format: date-time */
+            addedAt: string;
+            labels: components["schemas"]["Label"][];
         };
         ConversationsResponse: {
             data?: Record<string, never>[];
@@ -6041,6 +6313,97 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DividendsData"];
+                };
+            };
+        };
+    };
+    getDividendResearch: {
+        parameters: {
+            query?: {
+                years?: 5 | 10 | 15 | 20;
+                reviewId?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Instrument symbol, e.g. AAPL or AAPL.US */
+                symbol: components["parameters"]["symbol"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dividend research card */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DividendResearchData"];
+                };
+            };
+        };
+    };
+    getDividendResearchAnalysis: {
+        parameters: {
+            query?: {
+                kind?: "update" | "deep-dive" | "mention" | "note";
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Instrument symbol, e.g. AAPL or AAPL.US */
+                symbol: components["parameters"]["symbol"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Analysis archive page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DividendResearchAnalysisPage"];
+                };
+            };
+        };
+    };
+    calculateDividendValuation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Instrument symbol, e.g. AAPL or AAPL.US */
+                symbol: components["parameters"]["symbol"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DividendValuationRequest"];
+            };
+        };
+        responses: {
+            /** @description Scenario result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DividendValuationResult"];
+                };
+            };
+            /** @description Invalid scenario assumptions (e.g. r <= g, min > max) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        errors?: string[];
+                    };
                 };
             };
         };
@@ -8113,6 +8476,35 @@ export interface operations {
             };
         };
     };
+    updateWatchlist: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["watchlistId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    description?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Watchlist"];
+                };
+            };
+        };
+    };
     addWatchlistItem: {
         parameters: {
             query?: never;
@@ -8149,6 +8541,34 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Removed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Watchlist"];
+                };
+            };
+        };
+    };
+    replaceWatchlistItemLabels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["watchlistId"];
+                /** @description Instrument symbol, e.g. AAPL or AAPL.US */
+                symbol: components["parameters"]["symbol"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetLabelsRequest"];
+            };
+        };
+        responses: {
+            /** @description Labels set */
             200: {
                 headers: {
                     [name: string]: unknown;

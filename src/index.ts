@@ -9,6 +9,7 @@ import { createPortfolioCashRoutes } from "./routes/portfolio-cash.js"
 import { createLabelRoutes } from "./routes/labels.js"
 import { createPositionLabelRoutes } from "./routes/position-labels.js"
 import { createTransactionLabelRoutes } from "./routes/transaction-labels.js"
+import { createWatchlistRoutes } from "./routes/watchlists.js"
 import { createImportRoutes } from "./routes/import.js"
 import { createInternalRoutes } from "./routes/internal.js"
 import { createChartingRoutes } from "./routes/charting.js"
@@ -59,6 +60,9 @@ api.route("/portfolios/public", createPublicShareRoutes())
 api.route("/labels", createLabelRoutes())
 api.route("/positions", createPositionLabelRoutes())
 api.route("/portfolios", createTransactionLabelRoutes())
+
+// Feature #291 — watchlists (portfolio-domain, portfolios schema)
+api.route("/watchlists", createWatchlistRoutes())
 
 // §23 — import API (portfolios/labels bootstrap, transactions, sync-runs, wipe)
 api.route("/import", createImportRoutes())
