@@ -281,6 +281,13 @@
       "when": 1794760340313,
       "tag": "0039_doc_wallets_stock_categories",
       "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1796054437978,
+      "tag": "0040_short_human_torch",
+      "breakpoints": true
     }
   ]
 }
