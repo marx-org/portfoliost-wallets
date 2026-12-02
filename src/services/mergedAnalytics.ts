@@ -66,9 +66,46 @@ export interface MergedPoint {
   /** Σ net flow on THIS date — a date with no row contributes 0, which is what
    * makes a carried-forward portfolio's slice of that day's return 0. */
   netFlow: number
+  /**
+   * portfoliost#211 — the capital a portfolio brings with it when its snapshot
+   * history begins *inside* the series (its first row is on this date and this
+   * date is not the series start). Its value jumps by that amount while no
+   * external flow was recorded, so a return builder that sees only `netFlow`
+   * reads the arrival as a gain: on the compose fleet, `Top10` entering on
+   * 2026-10-15 with 149k of pre-window capital put the aggregate TWR index at
+   * 63 159 and made `xirr` converge to 925 (rejected by §53.1's sanity guard,
+   * so the XIRR tile dashed).
+   *
+   * It is deliberately kept apart from `netFlow` — the same separation
+   * `transferFlows.ts` enforces for TRANSFER legs: `netFlow` is the money basis
+   * and must stay external-only, this is the neutralising leg the return
+   * denominator needs.
+   */
+  entryFlow: number
   /** Σ withheld amounts, or `null` when any contributor did not measure them. */
   unpricedValue: number | null
   carriedValue: number | null
+}
+
+/**
+ * The entry leg for a portfolio whose snapshot history starts part-way into the
+ * series: everything it holds at its first row, minus the external flow already
+ * recorded on that row. A portfolio whose coverage starts at the series start
+ * needs no leg — the series' opening value already carries it.
+ */
+function entryLegByPortfolio(
+  firstDateOf: Map<string, string>,
+  arrival: Map<string, { value: number; netFlow: number }>,
+  seriesStart: string,
+): Map<string, number> {
+  const legs = new Map<string, number>()
+  for (const [portfolioId, first] of firstDateOf) {
+    if (first <= seriesStart) continue
+    const a = arrival.get(`${portfolioId}|${first}`)
+    if (!a) continue
+    legs.set(first, (legs.get(first) ?? 0) + a.value - a.netFlow)
+  }
+  return legs
 }
 
 function base(row: SnapshotRow): { date: string; value: number; invested: number } {
@@ -106,29 +143,45 @@ export function sumSnapshotsByDate(
 ): MergedPoint[] {
   const to = target.toUpperCase()
   const byDate = new Map<string, MergedPoint>()
+  const firstDateOf = new Map<string, string>()
+  const arrival = new Map<string, { value: number; netFlow: number }>()
   for (const row of rows) {
     const from = (row.baseCurrency ?? to).toUpperCase()
     const rate = from === to ? 1 : rateFor(from)
     if (rate == null) continue
     const value = Number(row.value) * rate
     const invested = Number(row.invested) * rate
+    const flow = Number(row.netFlow ?? 0) * rate
     const acc = byDate.get(row.snapshotDate) ?? {
       date: row.snapshotDate,
       value: 0,
       invested: 0,
       netFlow: 0,
+      entryFlow: 0,
       unpricedValue: null,
       carriedValue: null,
     }
     acc.value += value
     acc.invested += invested
     // Net flow is only ever counted on the date it happened; see MergedPoint.
-    acc.netFlow += Number(row.netFlow ?? 0) * rate
+    acc.netFlow += flow
     acc.unpricedValue = addWithheld(acc.unpricedValue, row, (r) => r.unpricedValue)
     acc.carriedValue = addWithheld(acc.carriedValue, row, (r) => r.carriedValue)
     byDate.set(row.snapshotDate, acc)
+
+    const pf = row.portfolioId ?? ""
+    const seen = firstDateOf.get(pf)
+    if (!seen || row.snapshotDate < seen) firstDateOf.set(pf, row.snapshotDate)
+    const a = arrival.get(`${pf}|${row.snapshotDate}`) ?? { value: 0, netFlow: 0 }
+    a.value += value
+    a.netFlow += flow
+    arrival.set(`${pf}|${row.snapshotDate}`, a)
   }
-  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date))
+
+  const out = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date))
+  const legs = entryLegByPortfolio(firstDateOf, arrival, out[0]?.date ?? "")
+  for (const p of out) p.entryFlow = legs.get(p.date) ?? 0
+  return out
 }
 
 /**
@@ -208,6 +261,7 @@ export function sumSnapshotsByDateForwardFilled(
     let value = 0
     let invested = 0
     let netFlow = 0
+    let entryFlow = 0
     let unpricedValue: number | null = null
     let carriedValue: number | null = null
     let any = false
@@ -222,7 +276,14 @@ export function sumSnapshotsByDateForwardFilled(
       value += carried.value
       invested += carried.invested
       // Flow counts only on its own date — see MergedPoint.
-      if (carried.date === date) netFlow += carried.netFlow
+      if (carried.date === date) {
+        netFlow += carried.netFlow
+        // #211 — this portfolio's history begins here, so the aggregate acquires
+        // `carried.value` on a day that recorded no external flow for it. Record
+        // the arrival as an entry leg so the return builders neutralise it instead
+        // of reading it as a gain. See MergedPoint.entryFlow.
+        if (i === 0 && out.length > 0) entryFlow += carried.value - carried.netFlow
+      }
       if (carried.unpricedValue != null && carried.carriedValue != null) {
         withheldKnown = true
         unpricedValue = (unpricedValue ?? 0) + carried.unpricedValue
@@ -235,6 +296,7 @@ export function sumSnapshotsByDateForwardFilled(
         value,
         invested,
         netFlow,
+        entryFlow,
         unpricedValue: withheldKnown ? unpricedValue : null,
         carriedValue: withheldKnown ? carriedValue : null,
       })
@@ -298,7 +360,11 @@ export function buildMergedPerformance(series: MergedPoint[], income = 0, realiz
   const capitalStart = series.findIndex((p) => p.value > 0 && p.invested > 0)
   const returns = capitalStart < 0 ? [] : series.slice(capitalStart)
   const values = returns.map((p) => p.value)
-  const flows = returns.map((p) => p.netFlow)
+  // The return denominator sees both legs: external money that arrived, and the
+  // capital a portfolio brought with it when its history began mid-series. See
+  // MergedPoint.entryFlow — without the second, a joining portfolio is booked as
+  // a gain and XIRR solves on a series that never received the money.
+  const flows = returns.map((p) => p.netFlow + p.entryFlow)
   const dates = returns.map((p) => p.date)
 
   // One point is a level, not a return: there is no prior day to difference, so
