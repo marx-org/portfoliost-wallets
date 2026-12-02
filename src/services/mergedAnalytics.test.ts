@@ -31,7 +31,7 @@ function merged(
   invested: number,
   over: Partial<MergedPoint> = {},
 ): MergedPoint {
-  return { date, value, invested, netFlow: 0, unpricedValue: null, carriedValue: null, ...over }
+  return { date, value, invested, netFlow: 0, entryFlow: 0, unpricedValue: null, carriedValue: null, ...over }
 }
 
 describe("sumSnapshotsByDate (§46.1)", () => {
@@ -124,10 +124,31 @@ describe("sumSnapshotsByDateForwardFilled (§63 follow-up)", () => {
       { portfolioId: "A", baseCurrency: "USD", snapshotDate: "2026-01-01", value: 1000, invested: 800 },
       { portfolioId: "B", baseCurrency: "USD", snapshotDate: "2026-01-02", value: 300, invested: 300 },
     ]
+    // B's 300 arrives on a day that recorded no flow for it, so the point carries
+    // the neutralising entry leg (#211) rather than pretending it was earned.
     expect(sumSnapshotsByDateForwardFilled(rows, RATES, "USD")).toEqual([
       merged("2026-01-01", 1000, 800),
-      merged("2026-01-02", 1300, 1100),
+      merged("2026-01-02", 1300, 1100, { entryFlow: 300 }),
     ])
+  })
+
+  it("an entry leg is the capital not already counted as flow on that day", () => {
+    // B's coverage starts on the 2nd, but it deposited 200 on the 2nd too: the
+    // leg is 1 300 − 200, the pre-window capital. Adding the whole value would
+    // double-count the deposit that is already in netFlow.
+    const rows: SnapshotRow[] = [
+      { portfolioId: "A", baseCurrency: "USD", snapshotDate: "2026-01-01", value: 1000, invested: 800 },
+      { portfolioId: "B", baseCurrency: "USD", snapshotDate: "2026-01-02", value: 1300, invested: 1200, netFlow: 200 },
+    ]
+    expect(sumSnapshotsByDateForwardFilled(rows, RATES, "USD")[1]).toEqual({
+      date: "2026-01-02",
+      value: 2300,
+      invested: 2000,
+      netFlow: 200,
+      entryFlow: 1100,
+      unpricedValue: null,
+      carriedValue: null,
+    })
   })
 
   it("converts via FX when carrying values forward", () => {
@@ -515,5 +536,135 @@ describe("§83.4: aggregate drawdown comes from computeRiskMetrics, not a second
     // as a PERCENT (null), never a risk-metrics fraction of the same name.
     expect(perf.annualizedReturn).toBeNull()
     expect(perf.annualizedReturnWithheldReason).toBe("insufficient_history")
+  })
+})
+
+/**
+ * portfoliost#211 — the aggregate XIRR tile rendered `—` for a fleet that
+ * plainly had capital in it.
+ *
+ * The compose fixture that triggered it is a portfolio created by two BUYs with
+ * no deposit behind them. §62.4 lets the ledger run below zero, so the merged
+ * series opened at a net worth of −3.8875 with `invested` still 0. `xirrCashFlows`
+ * anchors on `-values[0]`, which turns that opening into a POSITIVE flow; with no
+ * deposit anywhere in the window every leg then has the same sign, `xirr` throws,
+ * and the tile dashes. The same anchor also put the aggregate TWR index at
+ * −3 851 167.
+ *
+ * The rule the fix installs: the return series starts on the first day the
+ * aggregate actually holds capital. Earlier days stay as levels.
+ */
+describe("#211: the return series anchors on capital, not on an unfunded opening", () => {
+  // -3.8875 and 0.5225 are the real compose values: 1 AAPL @ 49.5325 and 1 JPM
+  // @ 296.58 bought for 350 with nothing deposited, so the cash leg is −350.
+  const UNFUNDED_START = [
+    merged("2026-06-01", -3.8875, 0),
+    merged("2026-06-02", 0.5225, 0),
+  ]
+
+  it("solves the aggregate XIRR once capital joins, instead of dashing", () => {
+    const perf = buildMergedPerformance([
+      ...UNFUNDED_START,
+      merged("2026-07-01", 1000.5225, 1000, { netFlow: 1000 }),
+      merged("2026-12-01", 1100.5225, 1000),
+    ])
+
+    expect(perf.xirr, "an aggregate holding 1000 of capital must not dash").not.toBeNull()
+    expect(perf.xirrWithheldReason).toBeNull()
+    // 9.99%, not 10%: the daily return is 100.5225/1000.5225 and the index is
+    // rounded to 2 dp upstream. Stating the rounded value keeps the assertion
+    // exact rather than hiding the rounding behind a loose tolerance.
+    expect(perf.timeWeightedReturn).toBe(9.99)
+    expect(perf.maxDrawdown).toBe(0)
+  })
+
+  it("keeps the pre-capital days on the series as levels, on the flat baseline", () => {
+    const perf = buildMergedPerformance([
+      ...UNFUNDED_START,
+      merged("2026-07-01", 1000.5225, 1000, { netFlow: 1000 }),
+      merged("2026-12-01", 1100.5225, 1000),
+    ])
+
+    expect(perf.timeSeries.map((p) => p.value)).toEqual([-3.8875, 0.5225, 1000.5225, 1100.5225])
+    // The index is flat at 100 until capital exists: no return can be claimed
+    // across a stretch with nothing invested, and the SPA's Yearly view needs a
+    // base point to difference against.
+    expect(perf.timeSeries[0].cumulativeTwr).toBe(100)
+    expect(perf.timeSeries[1].cumulativeTwr).toBe(100)
+    expect(perf.timeSeries[2].cumulativeTwr).toBe(100)
+    expect(perf.timeSeries[3].cumulativeTwr).toBe(109.99)
+    // The poisoned index (−3.85M) is gone, and the money totals are untouched:
+    // they are last-point based, so anchoring never moved them.
+    expect(perf.totalValue).toBeCloseTo(1100.5225, 6)
+    expect(perf.capitalBasis).toBe(1000)
+  })
+
+  it("states the real reason when nothing in the fleet was ever funded", () => {
+    const perf = buildMergedPerformance(UNFUNDED_START)
+    expect(perf.xirr).toBeNull()
+    expect(perf.xirrWithheldReason).toBe("no_capital")
+    // Nothing was ever invested, so no index is claimed at all.
+    expect(perf.timeSeries.every((p) => p.cumulativeTwr === undefined)).toBe(true)
+  })
+
+  it("changes nothing for a series that starts with capital", () => {
+    const perf = buildMergedPerformance([
+      merged("2026-01-01", 1000, 800),
+      merged("2026-01-02", 1200, 800),
+    ])
+    expect(perf.timeSeries.map((p) => p.cumulativeTwr)).toEqual([100, 120])
+    expect(perf.timeWeightedReturn).toBe(20)
+  })
+})
+
+/**
+ * portfoliost#211, second cause of the dashed XIRR tile.
+ *
+ * `Top10` in the compose fixture is the shape that broke the aggregate: its
+ * snapshot coverage starts on 2026-10-15, but 138 083.40 was deposited before
+ * that (§69.4 seeds `invested` with pre-window capital). The aggregate therefore
+ * gains 149 682.40 of value on a day with no recorded flow. `buildTwr` books it
+ * as a return, and `xirr` — solving on a series that never received the money —
+ * lands on 925, which §53.1's sanity guard rejects, so the tile renders `—`.
+ *
+ * The rule: a portfolio entering the series brings its capital as a neutralising
+ * entry leg, exactly as the series' own opening value does at the anchor.
+ */
+describe("#211: a portfolio joining the aggregate brings capital, not a gain", () => {
+  // A is 1 000 of capital that becomes 1 200 — a 20% level, 10.07% time-weighted
+  // once B joins. B is Top10's real payload.
+  const ROWS: SnapshotRow[] = [
+    { portfolioId: "A", baseCurrency: "USD", snapshotDate: "2026-01-01", value: 1000, invested: 1000 },
+    { portfolioId: "A", baseCurrency: "USD", snapshotDate: "2026-06-01", value: 1100, invested: 1000 },
+    { portfolioId: "A", baseCurrency: "USD", snapshotDate: "2026-12-01", value: 1200, invested: 1000 },
+    { portfolioId: "B", baseCurrency: "USD", snapshotDate: "2026-10-15", value: 149682.4, invested: 138083.4 },
+    { portfolioId: "B", baseCurrency: "USD", snapshotDate: "2026-12-01", value: 149682.4, invested: 138083.4 },
+  ]
+
+  it("records the arrival as an entry leg on the day the portfolio first appears", () => {
+    const series = sumSnapshotsByDateForwardFilled(ROWS, () => 1, "USD")
+    expect(series.map((p) => p.entryFlow)).toEqual([0, 0, 149682.4, 0])
+  })
+
+  it("keeps the aggregate index continuous across the join", () => {
+    const perf = buildMergedPerformance(sumSnapshotsByDateForwardFilled(ROWS, () => 1, "USD"))
+    expect(perf.timeSeries.map((p) => p.cumulativeTwr)).toEqual([100, 110, 110, 110.07])
+    expect(perf.timeWeightedReturn).toBe(10.07)
+  })
+
+  it("solves XIRR on the joined fleet instead of dashing", () => {
+    const perf = buildMergedPerformance(sumSnapshotsByDateForwardFilled(ROWS, () => 1, "USD"))
+    expect(perf.xirr).toBe(0.99)
+    expect(perf.xirrWithheldReason).toBeNull()
+  })
+
+  it("and shows what the missing leg did: a 14 988% index and a rejected root", () => {
+    // Same series with the legs zeroed — the behaviour before the fix. Kept as a
+    // regression guard so nobody "simplifies" entryFlow away.
+    const series = sumSnapshotsByDateForwardFilled(ROWS, () => 1, "USD").map((p) => ({ ...p, entryFlow: 0 }))
+    const perf = buildMergedPerformance(series)
+    expect(perf.timeWeightedReturn).toBe(14988.24)
+    expect(perf.xirr).toBeNull()
+    expect(perf.xirrWithheldReason).toBe("insufficient_history")
   })
 })
