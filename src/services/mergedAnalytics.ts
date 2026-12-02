@@ -21,6 +21,18 @@
  * which is the aggregate's own daily return. No per-portfolio weighting is
  * applied, because none is needed: the aggregate IS the sum, and the flow that
  * moved it is the sum of the flows that moved its parts.
+ *
+ * #211 — two properties of a merged series break that basis, and both are
+ * fixed here rather than in the SPA:
+ *   - the return columns are anchored on the FIRST day the fleet has capital
+ *     (`value > 0 && invested > 0`). An unfunded or negative-net-worth opening
+ *     has no money to annualise, so differencing across it produces roots that
+ *     the XIRR solver rejects; days before the anchor carry the flat 100.
+ *   - a portfolio whose snapshot history starts mid-series brings value in with
+ *     no flow recorded anywhere. That value is booked as an entry leg
+ *     (`entryFlow`) on the day it appears. Entry legs stay separate from
+ *     `netFlow`, which remains the external-money basis — the same split the
+ *     internal transfer legs use in `transferFlows.ts`.
  */
 
 import {
