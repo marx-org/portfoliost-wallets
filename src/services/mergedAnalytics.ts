@@ -274,20 +274,37 @@ export function sumSnapshotsByDateForwardFilled(
  * §82.1's comment at the per-portfolio route already records.
  */
 export function buildMergedPerformance(series: MergedPoint[], income = 0, realized = 0, unrealized = 0) {
-  const values = series.map((p) => p.value)
-  const flows = series.map((p) => p.netFlow)
-  const dates = series.map((p) => p.date)
-
   const last = series[series.length - 1]
   const totalValue = last?.value ?? 0
   const capitalBasis = last?.invested ?? 0
   const totalReturn = totalValue - capitalBasis
   const totalReturnPercent = capitalBasis > 0 ? (totalReturn / capitalBasis) * 100 : 0
 
+  // portfoliost#211 — a return series needs capital at its start.
+  //
+  // A portfolio created by trades with no cash seeded replays as a negative
+  // balance (§62.4: BUY −(notional+fees), no deposit behind it), so the merged
+  // series can open on days whose net worth is ≤ 0 while `invested` is still 0.
+  // Anchoring the indices on such a day is not a measurement: `buildTwr` divides
+  // by a non-positive base (one unfunded portfolio in compose put the aggregate
+  // index at −3 851 167), and `xirrCashFlows` opens with `-values[0]`, which
+  // flips the opening leg to a positive flow. With no deposit anywhere in the
+  // window every leg then comes out the same sign and `xirr` throws — the tile
+  // renders `—` for an aggregate that plainly has 138k of capital in it.
+  //
+  // So the money- and time-weighted series start on the first day the aggregate
+  // actually holds capital. Earlier days stay on the series as levels (the money
+  // totals are last-point based and unaffected); they simply claim no return.
+  const capitalStart = series.findIndex((p) => p.value > 0 && p.invested > 0)
+  const returns = capitalStart < 0 ? [] : series.slice(capitalStart)
+  const values = returns.map((p) => p.value)
+  const flows = returns.map((p) => p.netFlow)
+  const dates = returns.map((p) => p.date)
+
   // One point is a level, not a return: there is no prior day to difference, so
   // no return is claimed. The old code hard-nulled these unconditionally, which
   // is right for "not implemented" and wrong now that they ARE implemented.
-  const hasReturn = series.length >= 2
+  const hasReturn = returns.length >= 2
   const twrIndex = buildTwr(values, flows)
   const twrLast = twrIndex[twrIndex.length - 1]
   const mwrIndex = hasReturn ? buildMwr(values, flows, dates) : []
@@ -310,8 +327,11 @@ export function buildMergedPerformance(series: MergedPoint[], income = 0, realiz
       invested: p.invested,
       // 100-based, like the stored per-portfolio column the SPA's Yearly view
       // differences. Absent rather than null on index 0 only if the builder
-      // produced no index at all.
-      cumulativeTwr: twrIndex[i] === undefined ? undefined : twrIndex[i],
+      // produced no index at all. Days before the aggregate has capital carry the
+      // flat baseline: the index cannot be differenced across a stretch with no
+      // capital in it, and reporting `undefined` there would delete the Yearly
+      // view's base point and turn a working table into "no yearly data".
+      cumulativeTwr: capitalStart < 0 ? undefined : twrIndex[i - capitalStart] ?? 100,
       // Absent means "not measured" (see SnapshotRow.unpricedValue) — the chart
       // chip must be able to say "unknown", not "nothing withheld".
       unpricedValue: p.unpricedValue ?? undefined,
@@ -322,7 +342,7 @@ export function buildMergedPerformance(series: MergedPoint[], income = 0, realiz
     totalReturn,
     totalReturnPercent,
     monthlyReturns: buildMonthlyReturns(
-      series.map((p, i) => ({ date: p.date, cumulativeTwr: twrIndex[i] ?? null })),
+      returns.map((p, i) => ({ date: p.date, cumulativeTwr: twrIndex[i] ?? null })),
     ),
     timeWeightedReturn: hasReturn && twrLast !== undefined
       ? Math.round((twrLast - 100) * 100) / 100
@@ -342,9 +362,12 @@ export function buildMergedPerformance(series: MergedPoint[], income = 0, realiz
         : null,
     annualizedReturnWithheldReason: annualizedWithheld,
     // §284/§286 — annualised money-weighted rate, distinct from the period MWR
-    // above; withheld when the aggregate flows cannot be solved.
+    // above; withheld when the aggregate flows cannot be solved. The reason now
+    // says which: no capital anywhere in the window (nothing to weight) versus
+    // flows the solver cannot handle (§53.1 rejects an absurd root).
     xirr: xirrRate === null ? null : Math.round(xirrRate * 10000) / 100,
-    xirrWithheldReason: hasReturn && xirrRate === null ? "insufficient_history" : null,
+    xirrWithheldReason:
+      xirrRate === null ? (capitalStart < 0 ? "no_capital" : hasReturn ? "insufficient_history" : null) : null,
     // §286 — dividends + interest over the window, summed across portfolios.
     income,
     realizedGains: realized,

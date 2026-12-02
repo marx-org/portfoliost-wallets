@@ -517,3 +517,81 @@ describe("§83.4: aggregate drawdown comes from computeRiskMetrics, not a second
     expect(perf.annualizedReturnWithheldReason).toBe("insufficient_history")
   })
 })
+
+/**
+ * portfoliost#211 — the aggregate XIRR tile rendered `—` for a fleet that
+ * plainly had capital in it.
+ *
+ * The compose fixture that triggered it is a portfolio created by two BUYs with
+ * no deposit behind them. §62.4 lets the ledger run below zero, so the merged
+ * series opened at a net worth of −3.8875 with `invested` still 0. `xirrCashFlows`
+ * anchors on `-values[0]`, which turns that opening into a POSITIVE flow; with no
+ * deposit anywhere in the window every leg then has the same sign, `xirr` throws,
+ * and the tile dashes. The same anchor also put the aggregate TWR index at
+ * −3 851 167.
+ *
+ * The rule the fix installs: the return series starts on the first day the
+ * aggregate actually holds capital. Earlier days stay as levels.
+ */
+describe("#211: the return series anchors on capital, not on an unfunded opening", () => {
+  // -3.8875 and 0.5225 are the real compose values: 1 AAPL @ 49.5325 and 1 JPM
+  // @ 296.58 bought for 350 with nothing deposited, so the cash leg is −350.
+  const UNFUNDED_START = [
+    merged("2026-06-01", -3.8875, 0),
+    merged("2026-06-02", 0.5225, 0),
+  ]
+
+  it("solves the aggregate XIRR once capital joins, instead of dashing", () => {
+    const perf = buildMergedPerformance([
+      ...UNFUNDED_START,
+      merged("2026-07-01", 1000.5225, 1000, { netFlow: 1000 }),
+      merged("2026-12-01", 1100.5225, 1000),
+    ])
+
+    expect(perf.xirr, "an aggregate holding 1000 of capital must not dash").not.toBeNull()
+    expect(perf.xirrWithheldReason).toBeNull()
+    // 9.99%, not 10%: the daily return is 100.5225/1000.5225 and the index is
+    // rounded to 2 dp upstream. Stating the rounded value keeps the assertion
+    // exact rather than hiding the rounding behind a loose tolerance.
+    expect(perf.timeWeightedReturn).toBe(9.99)
+    expect(perf.maxDrawdown).toBe(0)
+  })
+
+  it("keeps the pre-capital days on the series as levels, on the flat baseline", () => {
+    const perf = buildMergedPerformance([
+      ...UNFUNDED_START,
+      merged("2026-07-01", 1000.5225, 1000, { netFlow: 1000 }),
+      merged("2026-12-01", 1100.5225, 1000),
+    ])
+
+    expect(perf.timeSeries.map((p) => p.value)).toEqual([-3.8875, 0.5225, 1000.5225, 1100.5225])
+    // The index is flat at 100 until capital exists: no return can be claimed
+    // across a stretch with nothing invested, and the SPA's Yearly view needs a
+    // base point to difference against.
+    expect(perf.timeSeries[0].cumulativeTwr).toBe(100)
+    expect(perf.timeSeries[1].cumulativeTwr).toBe(100)
+    expect(perf.timeSeries[2].cumulativeTwr).toBe(100)
+    expect(perf.timeSeries[3].cumulativeTwr).toBe(109.99)
+    // The poisoned index (−3.85M) is gone, and the money totals are untouched:
+    // they are last-point based, so anchoring never moved them.
+    expect(perf.totalValue).toBeCloseTo(1100.5225, 6)
+    expect(perf.capitalBasis).toBe(1000)
+  })
+
+  it("states the real reason when nothing in the fleet was ever funded", () => {
+    const perf = buildMergedPerformance(UNFUNDED_START)
+    expect(perf.xirr).toBeNull()
+    expect(perf.xirrWithheldReason).toBe("no_capital")
+    // Nothing was ever invested, so no index is claimed at all.
+    expect(perf.timeSeries.every((p) => p.cumulativeTwr === undefined)).toBe(true)
+  })
+
+  it("changes nothing for a series that starts with capital", () => {
+    const perf = buildMergedPerformance([
+      merged("2026-01-01", 1000, 800),
+      merged("2026-01-02", 1200, 800),
+    ])
+    expect(perf.timeSeries.map((p) => p.cumulativeTwr)).toEqual([100, 120])
+    expect(perf.timeWeightedReturn).toBe(20)
+  })
+})
