@@ -29,6 +29,7 @@ import {
   computeRiskMetrics,
 } from "../services/riskMetrics.js"
 import { buildDailyReturns, buildMonthlyReturns, moneyWeightedRate } from "../services/returnColumns.js"
+import { firstCapitalIndex, indexPoints, reanchor } from "../returns/anchor.js"
 import { loadIncome, sumIncome } from "../services/income.js"
 import { realizedGains, unrealizedGains } from "../services/gains.js"
 import { resolveRates, fxTo } from "../services/instruments-fx.js"
@@ -2009,6 +2010,8 @@ async function resolveAggregateBase(
       .select({
         snapshotDate: valueSnapshots.snapshotDate,
         value: valueSnapshots.value,
+        // #145 — the anchor predicate needs the capital basis, not just the value.
+        invested: valueSnapshots.invested,
         netFlow: valueSnapshots.netFlow,
         cumulativeTwr: valueSnapshots.cumulativeTwr,
         cumulativeMwr: valueSnapshots.cumulativeMwr,
@@ -2021,18 +2024,53 @@ async function resolveAggregateBase(
       )
       .orderBy(asc(valueSnapshots.snapshotDate))
 
-    const values = rows.map((r) => Number(r.value))
-    const flows = rows.map((r) => Number(r.netFlow))
-    const dates = rows.map((r) => r.snapshotDate)
+    // #145 — the same capital anchor `/:id/analytics` (#268) and the aggregate
+    // (#211) use. Two defects lived here: the window's `cumulative_mwr` is
+    // 100-based over ALL history, so `last − 100` was the index LEVEL rather
+    // than the window return, and a portfolio whose trades have no cash legs
+    // replays with `netFlow = 0` on every purchase day, so `buildDailyReturns`
+    // read each acquisition as a market gain and every risk metric downstream
+    // was built on that fake chain.
+    const capitalStart = firstCapitalIndex(rows)
+    if (capitalStart < 0) {
+      // Nothing was ever invested: no rate can be computed, so every one of
+      // them is withheld with the reason the SPA already renders as "nothing
+      // invested yet". The contract declares the dispersion fields as
+      // non-nullable, so the honest zero here is "no measured dispersion".
+      // A window with no rows at all is out of data, not out of capital.
+      const reason = rows.length === 0 ? "insufficient_history" : "no_capital"
+      return c.json({
+        sharpeRatio: 0,
+        sortinoRatio: 0,
+        calmarRatio: 0,
+        volatility: 0,
+        maxDrawdown: 0,
+        winRate: 0,
+        periodReturnPercent: 0,
+        annualizedReturn: null,
+        annualizedReturnWithheldReason: reason,
+        moneyWeightedReturn: null,
+        moneyWeightedReturnWithheldReason: reason,
+      } satisfies components["schemas"]["PortfolioRiskMetrics"])
+    }
+
+    const window = rows.slice(capitalStart)
+    const values = window.map((r) => Number(r.value))
+    const flows = window.map((r) => Number(r.netFlow))
+    const dates = window.map((r) => r.snapshotDate)
 
     // §81.1 — risk metrics must be flow-neutral: a deposit moves `value` with
     // no market move behind it, and deriving returns from `value` booked every
     // cash flow as a return.
     const returns = buildDailyReturns(values, flows)
 
-    // Use pre-computed MWR index as the money-weighted return scalar (last point − 100)
-    const lastMwr = rows.length > 0 ? rows[rows.length - 1].cumulativeMwr : null
-    const mwrPercent = lastMwr !== null ? Math.round((Number(lastMwr) - 100) * 100) / 100 : null
+    // Pre-computed MWR index, re-anchored by ratio on the window's first capital
+    // day so `last − 100` is the period return over the window.
+    const mwrCol = reanchor(window.map((r) => (r.cumulativeMwr === null ? null : Number(r.cumulativeMwr))))
+    const mwrPoints = indexPoints(mwrCol, dates)
+    const mwrPercent = mwrPoints.length > 0
+      ? Math.round((mwrPoints[mwrPoints.length - 1].index - 100) * 100) / 100
+      : null
 
     const metrics = computeRiskMetrics(returns, dates)
 
@@ -2047,7 +2085,7 @@ async function resolveAggregateBase(
       annualizedReturn: metrics.annualizedReturn,
       annualizedReturnWithheldReason: metrics.annualizedReturnWithheldReason,
       moneyWeightedReturn: mwrPercent,
-      moneyWeightedReturnWithheldReason: null,
+      moneyWeightedReturnWithheldReason: mwrPercent === null ? "insufficient_history" : null,
     } satisfies components["schemas"]["PortfolioRiskMetrics"])
   })
 
