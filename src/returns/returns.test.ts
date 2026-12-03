@@ -175,4 +175,19 @@ describe("buildMonthlyReturns", () => {
     expect(out[1]).toEqual({ month: "2024-02", returnPercent: 10 })
     expect(out[2].returnPercent).toBeCloseTo(-10, 6)
   })
+
+  // #268 — the index is 100-based over ALL history, so a window that opens
+  // mid-history starts at some level L ≠ 100. Seeding the accumulator with a
+  // hardcoded 100 read the first month's index LEVEL as its return: a December
+  // that moved 1238.5 → 1273.92 (+2.86 %) rendered as `1173,92 %`.
+  it("measures the first month from its own opening point, not from 100", () => {
+    const series = [
+      { date: "2025-12-03", cumulativeTwr: 1238.5 },
+      { date: "2025-12-31", cumulativeTwr: 1273.92 },
+      { date: "2026-01-31", cumulativeTwr: 1282.86 },
+    ]
+    const out = buildMonthlyReturns(series)
+    expect(out[0]).toEqual({ month: "2025-12", returnPercent: 2.86 })
+    expect(out[1]).toEqual({ month: "2026-01", returnPercent: 0.7 })
+  })
 })

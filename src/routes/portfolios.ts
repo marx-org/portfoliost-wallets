@@ -1663,26 +1663,73 @@ async function resolveAggregateBase(
         : eq(valueSnapshots.portfolioId, id))
       .orderBy(asc(valueSnapshots.snapshotDate))
 
-    const timeSeries = rows.map((r) => ({
-      date: r.snapshotDate,
-      value: Number(r.value),
-      // Cumulative net money-in (same currency as value) — the "invested"
-      // line the performance chart overlays (value − invested = profit).
-      invested: Number(r.invested),
-      // §78.5 — how much of `value` is NOT here. Absent rather than 0 on a
-      // pre-migration row: `unpriced_value` defaults to 0, so a row written
-      // before the column existed reads as "nothing withheld", which is the
-      // opposite of true for the portfolios that most need it. `undefined`
-      // lets the UI say "unknown" instead of "complete".
-      unpricedValue: r.unpricedValue === null ? undefined : Number(r.unpricedValue),
-      // §72.31 — same treatment: absent means "not measured", and both columns
-      // default to 0, so coercing would claim "nothing withheld" on a
-      // pre-migration row.
-      carriedValue: r.carriedValue === null ? undefined : Number(r.carriedValue),
-      cumulativeTwr: r.cumulativeTwr !== null ? Number(r.cumulativeTwr) : undefined,
-      cumulativeMwr: r.cumulativeMwr !== null ? Number(r.cumulativeMwr) : undefined,
-      cumulativeSimple: r.cumulativeSimple !== null ? Number(r.cumulativeSimple) : undefined,
-    }))
+    // #268 — a return series needs capital at its start, the same rule the
+    // aggregate already applies (#211, `mergedAnalytics.capitalStart`).
+    //
+    // A portfolio created by trades with no cash behind them replays with
+    // `invested = 0` on every day while `value` climbs with each purchase:
+    // `buildTwr` divides by `V_{t-1} + netFlow_t`, so an acquisition with no
+    // recorded funding books as a market gain. PROD
+    // (f7f11a97…, "V: Portfel TT"): three unfunded BUY days contributed
+    // +102 %, +87 % and +48 %, and the tile read `TWR p.a. +1202,57 %` for a
+    // portfolio that is down 12,8 %. Anchoring on the first day with capital
+    // refuses to annualise a series with no money in it; the withheld reason
+    // says which (`no_capital` — the SPA already renders it as "nothing
+    // invested yet").
+    const capitalStart = rows.findIndex((r) => Number(r.value) > 0 && Number(r.invested) > 0)
+    const returnRows = capitalStart < 0 ? [] : rows.slice(capitalStart)
+    const hasReturn = returnRows.length >= 2
+    const returnValues = returnRows.map((r) => Number(r.value))
+    const returnFlows = returnRows.map((r) => Number(r.netFlow ?? 0))
+    const returnDates = returnRows.map((r) => r.snapshotDate)
+    // The stored columns are 100-based over ALL history; the window response is
+    // re-anchored on the first day with capital by RATIO, so the index keeps its
+    // shape and 100 means "the window's opening capital day". Recomputing from
+    // `value`/`netFlow` here would discard the stored index (which is the
+    // authoritative pre-computed series) and is not the same number.
+    const baseTwr = capitalStart >= 0 ? rows[capitalStart].cumulativeTwr : null
+    const baseMwr = capitalStart >= 0 ? rows[capitalStart].cumulativeMwr : null
+    const baseSimple = capitalStart >= 0 ? rows[capitalStart].cumulativeSimple : null
+    const reanchor = (v: number | null, base: number | null): number | null =>
+      v === null || base === null || base <= 0 ? null : (v / base) * 100
+    const col = (key: "cumulativeTwr" | "cumulativeMwr" | "cumulativeSimple", base: number | null) =>
+      returnRows.map((r) => reanchor(r[key] === null ? null : Number(r[key]), base))
+    const twrCol = col("cumulativeTwr", baseTwr === null ? null : Number(baseTwr))
+    const mwrCol = col("cumulativeMwr", baseMwr === null ? null : Number(baseMwr))
+    const simpleCol = col("cumulativeSimple", baseSimple === null ? null : Number(baseSimple))
+    const compact = (c: Array<number | null>): number[] => c.flatMap((v) => (v === null ? [] : [v]))
+    const twrIndex = compact(twrCol)
+    const mwrIndex = compact(mwrCol)
+    const simpleIndex = compact(simpleCol)
+
+    const timeSeries = rows.map((r, i) => {
+      // #268 — the return columns are re-anchored on the first day the portfolio
+      // holds capital, so the index is 100-based over the WINDOW (which is what
+      // `drawdown.ts` and the Yearly view already assume). Days before the anchor
+      // stay on the series as levels and claim no return.
+      const j = i - capitalStart
+      const anchored = capitalStart >= 0 && j >= 0 && j < returnRows.length
+      return {
+        date: r.snapshotDate,
+        value: Number(r.value),
+        // Cumulative net money-in (same currency as value) — the "invested"
+        // line the performance chart overlays (value − invested = profit).
+        invested: Number(r.invested),
+        // §78.5 — how much of `value` is NOT here. Absent rather than 0 on a
+        // pre-migration row: `unpriced_value` defaults to 0, so a row written
+        // before the column existed reads as "nothing withheld", which is the
+        // opposite of true for the portfolios that most need it. `undefined`
+        // lets the UI say "unknown" instead of "complete".
+        unpricedValue: r.unpricedValue === null ? undefined : Number(r.unpricedValue),
+        // §72.31 — same treatment: absent means "not measured", and both columns
+        // default to 0, so coercing would claim "nothing withheld" on a
+        // pre-migration row.
+        carriedValue: r.carriedValue === null ? undefined : Number(r.carriedValue),
+        cumulativeTwr: anchored ? (twrCol[j] ?? undefined) : undefined,
+        cumulativeMwr: anchored ? (mwrCol[j] ?? undefined) : undefined,
+        cumulativeSimple: anchored ? (simpleCol[j] ?? undefined) : undefined,
+      }
+    })
     const lastRow = rows[rows.length - 1]
     const firstRow = rows[0]
     const totalValue = Number(lastRow?.value ?? 0)
@@ -1691,7 +1738,11 @@ async function resolveAggregateBase(
     const totalReturnPercent = capitalBasis > 0 ? (totalReturn / capitalBasis) * 100 : 0
 
     // Monthly returns: month-over-month growth of the flow-adjusted TWR index
-    const monthlyReturns = buildMonthlyReturns(rows.map((r) => ({ date: r.snapshotDate, cumulativeTwr: r.cumulativeTwr === null ? null : Number(r.cumulativeTwr) })))
+    const monthlyReturns = buildMonthlyReturns(
+      timeSeries.flatMap((p) =>
+        p.cumulativeTwr === undefined ? [] : [{ date: p.date, cumulativeTwr: p.cumulativeTwr }],
+      ),
+    )
 
     // §82.1 — TWR p.a. for the Performance tab's tile, read off the SAME stored
     // flow-neutral index the month-over-month bars above are built from. §81.2
@@ -1702,12 +1753,8 @@ async function resolveAggregateBase(
     //
     // Rows with no `cumulative_twr` are dropped, not coerced: a 0 in the index
     // is a −100% day, not a gap.
-    const twrPoints = rows.flatMap((r) =>
-      r.cumulativeTwr === null ? [] : [{ date: r.snapshotDate, index: Number(r.cumulativeTwr) }],
-    )
-    const twrIndex = twrPoints.map((p) => p.index)
-    const twrDates = twrPoints.map((p) => p.date)
-    const annualizedReturnWithheld = annualizedReturnWithheldReason(twrIndex, twrDates)
+    const annualizedReturnWithheld =
+      capitalStart < 0 ? "no_capital" : annualizedReturnWithheldReason(twrIndex, returnDates)
     // A PERCENT, matching every sibling in `performance.*` (totalReturnPercent,
     // moneyWeightedReturn and timeWeightedReturn are all percents). `/risk-metrics`
     // returns a FRACTION under the same contract field name — a unit split this
@@ -1715,7 +1762,7 @@ async function resolveAggregateBase(
     // routes renders one of them 100× out.
     const annualizedReturnPercent =
       annualizedReturnWithheld === null
-        ? Math.round(annualizedReturn(twrIndex, twrDates) * 10000) / 100
+        ? Math.round(annualizedReturn(twrIndex, returnDates) * 10000) / 100
         : null
 
     // §284 — the annualised money-weighted rate (XIRR). Distinct from
@@ -1723,12 +1770,13 @@ async function resolveAggregateBase(
     // old code returned that cumulative figure under the "XIRR" label, so a
     // multi-year 183% cumulative return read as an impossible annual rate.
     // Solved from the window's own value/flow series; withheld when unsolvable.
-    const windowValues = rows.map((r) => Number(r.value))
-    const windowFlows = rows.map((r) => Number(r.netFlow ?? 0))
-    const windowDates = rows.map((r) => r.snapshotDate)
+    const windowValues = returnValues
+    const windowFlows = returnFlows
+    const windowDates = returnDates
     const xirrRate = moneyWeightedRate(windowValues, windowFlows, windowDates)
     const xirrPercent = xirrRate === null ? null : Math.round(xirrRate * 10000) / 100
-    const xirrWithheldReason = xirrRate === null ? "insufficient_history" : null
+    const xirrWithheldReason =
+      xirrRate === null ? (capitalStart < 0 ? "no_capital" : "insufficient_history") : null
 
     // Benchmarks: mirror the portfolio's cash flows into each requested ticker
     // (D50) — BUYs invest cash in the benchmark, SELLs release it, seed = the
@@ -1805,16 +1853,19 @@ async function resolveAggregateBase(
         totalReturn,
         totalReturnPercent,
         monthlyReturns,
-        // Scalar return values derived from the last pre-computed cumulative index point
-        timeWeightedReturn: timeSeries.length > 0 && timeSeries[timeSeries.length - 1].cumulativeTwr !== undefined
-          ? Math.round(((timeSeries[timeSeries.length - 1].cumulativeTwr! - 100)) * 100) / 100
-          : null,
-        moneyWeightedReturn: timeSeries.length > 0 && timeSeries[timeSeries.length - 1].cumulativeMwr !== undefined
-          ? Math.round(((timeSeries[timeSeries.length - 1].cumulativeMwr! - 100)) * 100) / 100
-          : null,
-        simpleReturnPercent: timeSeries.length > 0 && timeSeries[timeSeries.length - 1].cumulativeSimple !== undefined
-          ? Math.round(((timeSeries[timeSeries.length - 1].cumulativeSimple! - 100)) * 100) / 100
-          : null,
+        // Scalar return values derived from the last pre-computed cumulative index point.
+        // #268 — the index is re-anchored at the window's first capital day, so
+        // `last − 100` is the period return (and matches the contract's
+        // "index − 100 over the window"). The old code read the STORED column,
+        // which is 100-based over all history, so a window opening at index L
+        // reported `L_last − 100` — 16 032,29 % where the period return was
+        // 1 202,57 %. All three are withheld when the window has no capital.
+        timeWeightedReturn:
+          hasReturn && twrIndex.length > 0 ? Math.round((twrIndex[twrIndex.length - 1] - 100) * 100) / 100 : null,
+        moneyWeightedReturn:
+          hasReturn && mwrIndex.length > 0 ? Math.round((mwrIndex[mwrIndex.length - 1] - 100) * 100) / 100 : null,
+        simpleReturnPercent:
+          hasReturn && simpleIndex.length > 0 ? Math.round((simpleIndex[simpleIndex.length - 1] - 100) * 100) / 100 : null,
         // §82.1 — declared in the contract since D86 but never returned here, so
         // the SPA had nothing to render a TWR p.a. tile from.
         annualizedReturn: annualizedReturnPercent,

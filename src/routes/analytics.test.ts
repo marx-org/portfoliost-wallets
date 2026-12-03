@@ -612,6 +612,63 @@ describe("GET /:id/analytics — performance.annualizedReturn (§82.1)", () => {
     expect(p.timeWeightedReturn).toBe(10)
     expect(p.annualizedReturn).toBe(10) // equal only because the span IS a year
   })
+
+  it("re-anchors a window that opens mid-history: the period return is last/first, not last−100 (#268)", async () => {
+    // The stored index is 100-based over ALL history, so a window that starts
+    // later opens at some level L ≠ 100. Reading `last − 100` reported the
+    // index level as a return (16 032,29 % where the period return was
+    // 1 202,57 %). The response re-anchors on the window's first capital day.
+    const p = await (async () => {
+      const { db, user, headers } = await makeHarness("ann-reanchor")
+      const pf = await seedPortfolio(db, user.id)
+      await seedTwr(db, pf.id, daysFrom("2025-01-01", 366), 1238.5, 16132.29)
+      const res = await app(db).request(`/api/portfolios/${pf.id}/analytics?timeframe=ALL`, { headers })
+      return (await res.json()).performance as {
+        timeWeightedReturn: number
+        annualizedReturn: number
+        timeSeries: Array<{ cumulativeTwr?: number }>
+      }
+    })()
+    expect(p.timeWeightedReturn).toBeCloseTo(1202.57, 2)
+    expect(p.annualizedReturn).toBeCloseTo(1202.57, 2)
+    // 100 at the window's opening capital day, not 1238.5.
+    expect(p.timeSeries[0].cumulativeTwr).toBe(100)
+  })
+
+  it("withholds every return when the window has no capital at all (#268)", async () => {
+    // PROD f7f11a97… ("V: Portfel TT"): a virtual portfolio whose trades have
+    // no cash behind them. `invested` is 0 on every day while `value` climbs
+    // with each purchase, so `buildTwr` books the acquisitions as gains and
+    // the tile read `TWR p.a. +1202,57 %` for a portfolio down 12,8 %.
+    const { db, user, headers } = await makeHarness("ann-no-capital")
+    const pf = await seedPortfolio(db, user.id)
+    const dates = daysFrom("2025-01-01", 366)
+    for (let i = 0; i < dates.length; i++) {
+      await db.insert(valueSnapshots).values({
+        portfolioId: pf.id,
+        snapshotDate: dates[i],
+        value: String(1000 + i * 90), // purchases inflate the value
+        invested: "0", // …with no money behind them
+        netFlow: "0",
+        cumulativeTwr: String(1238.5 + i * 40),
+        cumulativeMwr: String(1238.5 + i * 40),
+        cumulativeSimple: String(1238.5 + i * 40),
+      })
+    }
+    const res = await app(db).request(`/api/portfolios/${pf.id}/analytics?timeframe=ALL`, { headers })
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.performance.annualizedReturn).toBeNull()
+    expect(body.performance.annualizedReturnWithheldReason).toBe("no_capital")
+    expect(body.performance.timeWeightedReturn).toBeNull()
+    expect(body.performance.moneyWeightedReturn).toBeNull()
+    expect(body.performance.simpleReturnPercent).toBeNull()
+    expect(body.performance.xirr).toBeNull()
+    expect(body.performance.xirrWithheldReason).toBe("no_capital")
+    // No return is claimed on any day, but the levels stay on the series.
+    expect(body.performance.timeSeries.every((p: { cumulativeTwr?: number }) => p.cumulativeTwr === undefined)).toBe(true)
+    expect(body.performance.timeSeries[0].value).toBe(1000)
+  })
 })
 
 describe("timeframeCutoff (1W/1M/3M windowing)", () => {
