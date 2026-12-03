@@ -1677,7 +1677,7 @@ async function resolveAggregateBase(
     // refuses to annualise a series with no money in it; the withheld reason
     // says which (`no_capital` — the SPA already renders it as "nothing
     // invested yet").
-    const capitalStart = rows.findIndex((r) => Number(r.value) > 0 && Number(r.invested) > 0)
+    const capitalStart = firstCapitalIndex(rows)
     const returnRows = capitalStart < 0 ? [] : rows.slice(capitalStart)
     const hasReturn = returnRows.length >= 2
     const returnValues = returnRows.map((r) => Number(r.value))
@@ -1688,28 +1688,31 @@ async function resolveAggregateBase(
     // shape and 100 means "the window's opening capital day". Recomputing from
     // `value`/`netFlow` here would discard the stored index (which is the
     // authoritative pre-computed series) and is not the same number.
-    const baseTwr = capitalStart >= 0 ? rows[capitalStart].cumulativeTwr : null
-    const baseMwr = capitalStart >= 0 ? rows[capitalStart].cumulativeMwr : null
-    const baseSimple = capitalStart >= 0 ? rows[capitalStart].cumulativeSimple : null
-    const reanchor = (v: number | null, base: number | null): number | null =>
-      v === null || base === null || base <= 0 ? null : (v / base) * 100
-    const col = (key: "cumulativeTwr" | "cumulativeMwr" | "cumulativeSimple", base: number | null) =>
-      returnRows.map((r) => reanchor(r[key] === null ? null : Number(r[key]), base))
-    const twrCol = col("cumulativeTwr", baseTwr === null ? null : Number(baseTwr))
-    const mwrCol = col("cumulativeMwr", baseMwr === null ? null : Number(baseMwr))
-    const simpleCol = col("cumulativeSimple", baseSimple === null ? null : Number(baseSimple))
-    const compact = (c: Array<number | null>): number[] => c.flatMap((v) => (v === null ? [] : [v]))
-    const twrIndex = compact(twrCol)
-    const mwrIndex = compact(mwrCol)
-    const simpleIndex = compact(simpleCol)
+    const column = (key: "cumulativeTwr" | "cumulativeMwr" | "cumulativeSimple") =>
+      reanchor(returnRows.map((r) => (r[key] === null ? null : Number(r[key]))))
+    const twrCol = column("cumulativeTwr")
+    const mwrCol = column("cumulativeMwr")
+    const simpleCol = column("cumulativeSimple")
+    // #146 — index points and their dates are compacted together. A null index
+    // row left its date behind in the parallel arrays, so `annualizedReturn`
+    // paired index[0] with a date from a dropped row and annualised the wrong span.
+    const twrPoints = indexPoints(twrCol, returnDates)
+    const mwrPoints = indexPoints(mwrCol, returnDates)
+    const simplePoints = indexPoints(simpleCol, returnDates)
+    const twrIndex = twrPoints.map((p) => p.index)
+    const mwrIndex = mwrPoints.map((p) => p.index)
+    const simpleIndex = simplePoints.map((p) => p.index)
+    const twrDates = twrPoints.map((p) => p.date)
 
     const timeSeries = rows.map((r, i) => {
       // #268 — the return columns are re-anchored on the first day the portfolio
       // holds capital, so the index is 100-based over the WINDOW (which is what
-      // `drawdown.ts` and the Yearly view already assume). Days before the anchor
-      // stay on the series as levels and claim no return.
+      // `drawdown.ts` and the Yearly view already assume).
       const j = i - capitalStart
-      const anchored = capitalStart >= 0 && j >= 0 && j < returnRows.length
+      // #146 — days before the anchor are levels, not returns: no capital, so the
+      // index there is a flat 100 baseline. `mergedAnalytics` gives the aggregate
+      // the same treatment; `undefined` here would delete the Yearly view's base
+      // point and render a working table as "no yearly data".
       return {
         date: r.snapshotDate,
         value: Number(r.value),
@@ -1726,23 +1729,27 @@ async function resolveAggregateBase(
         // default to 0, so coercing would claim "nothing withheld" on a
         // pre-migration row.
         carriedValue: r.carriedValue === null ? undefined : Number(r.carriedValue),
-        cumulativeTwr: anchored ? (twrCol[j] ?? undefined) : undefined,
-        cumulativeMwr: anchored ? (mwrCol[j] ?? undefined) : undefined,
-        cumulativeSimple: anchored ? (simpleCol[j] ?? undefined) : undefined,
+        cumulativeTwr: capitalStart < 0 ? undefined : j < 0 ? 100 : twrCol[j] ?? undefined,
+        cumulativeMwr: capitalStart < 0 ? undefined : j < 0 ? 100 : mwrCol[j] ?? undefined,
+        cumulativeSimple: capitalStart < 0 ? undefined : j < 0 ? 100 : simpleCol[j] ?? undefined,
       }
     })
     const lastRow = rows[rows.length - 1]
     const firstRow = rows[0]
     const totalValue = Number(lastRow?.value ?? 0)
     const capitalBasis = Number(lastRow?.invested ?? 0)
-    const totalReturn = totalValue - capitalBasis
+    // #146 — `totalReturn` is a non-nullable contract field, so with no capital
+    // recorded anywhere in the window the only honest value it can carry is 0.
+    // `totalValue − 0` would call the whole portfolio value a return, which is
+    // precisely the claim the withheld return columns above refuse to make.
+    const totalReturn = capitalBasis > 0 ? totalValue - capitalBasis : 0
     const totalReturnPercent = capitalBasis > 0 ? (totalReturn / capitalBasis) * 100 : 0
 
-    // Monthly returns: month-over-month growth of the flow-adjusted TWR index
+    // Monthly returns: month-over-month growth of the flow-adjusted TWR index.
+    // #146 — built from the anchored points only, as the aggregate does: months
+    // before the portfolio had capital carry a flat baseline and claim no return.
     const monthlyReturns = buildMonthlyReturns(
-      timeSeries.flatMap((p) =>
-        p.cumulativeTwr === undefined ? [] : [{ date: p.date, cumulativeTwr: p.cumulativeTwr }],
-      ),
+      twrPoints.map((p) => ({ date: p.date, cumulativeTwr: p.index })),
     )
 
     // §82.1 — TWR p.a. for the Performance tab's tile, read off the SAME stored
@@ -1755,7 +1762,7 @@ async function resolveAggregateBase(
     // Rows with no `cumulative_twr` are dropped, not coerced: a 0 in the index
     // is a −100% day, not a gap.
     const annualizedReturnWithheld =
-      capitalStart < 0 ? "no_capital" : annualizedReturnWithheldReason(twrIndex, returnDates)
+      capitalStart < 0 ? "no_capital" : annualizedReturnWithheldReason(twrIndex, twrDates)
     // A PERCENT, matching every sibling in `performance.*` (totalReturnPercent,
     // moneyWeightedReturn and timeWeightedReturn are all percents). `/risk-metrics`
     // returns a FRACTION under the same contract field name — a unit split this
@@ -1763,7 +1770,7 @@ async function resolveAggregateBase(
     // routes renders one of them 100× out.
     const annualizedReturnPercent =
       annualizedReturnWithheld === null
-        ? Math.round(annualizedReturn(twrIndex, returnDates) * 10000) / 100
+        ? Math.round(annualizedReturn(twrIndex, twrDates) * 10000) / 100
         : null
 
     // §284 — the annualised money-weighted rate (XIRR). Distinct from
@@ -1781,14 +1788,19 @@ async function resolveAggregateBase(
 
     // Benchmarks: mirror the portfolio's cash flows into each requested ticker
     // (D50) — BUYs invest cash in the benchmark, SELLs release it, seed = the
-    // portfolio's invested capital at the window start. Unknown tickers dropped.
+    // portfolio's value at the day its own return series starts. Unknown tickers
+    // dropped.
     let benchmarks: Array<NonNullable<components["schemas"]["PortfolioAnalytics"]["benchmarks"]>[number]> = []
-    if (benchmarkSymbols.length > 0 && firstRow && lastRow) {
-      const from = firstRow.snapshotDate
+    // #146 — the mirror starts and seeds at the capital anchor. Seeding from the
+    // window's first row measured the benchmark over a stretch in which the
+    // portfolio had no capital to compare against; with no capital anywhere there
+    // is nothing to mirror, so no benchmark series is returned at all.
+    if (benchmarkSymbols.length > 0 && returnRows.length > 0) {
+      const from = returnRows[0].snapshotDate
       const to = lastRow.snapshotDate
       const baseCurrency = pf.baseCurrency
       const flows = await dailyExternalFlows(database, c.req.header("Authorization") ?? "", id, from, to, baseCurrency)
-      const seedValue = Number(firstRow.value ?? 0)
+      const seedValue = Number(returnRows[0].value ?? 0)
       const calcType = (["moneyWeighted", "timeWeighted", "simple"] as const).includes(
         benchmarkCalcType as "moneyWeighted" | "timeWeighted" | "simple",
       )
@@ -1865,8 +1877,11 @@ async function resolveAggregateBase(
           hasReturn && twrIndex.length > 0 ? Math.round((twrIndex[twrIndex.length - 1] - 100) * 100) / 100 : null,
         moneyWeightedReturn:
           hasReturn && mwrIndex.length > 0 ? Math.round((mwrIndex[mwrIndex.length - 1] - 100) * 100) / 100 : null,
+        // #146 — the contract declares `simpleReturnPercent` as a number, not a
+        // nullable one, so an unmeasured return omits the key rather than sending
+        // null, exactly as `mergedAnalytics` does.
         simpleReturnPercent:
-          hasReturn && simpleIndex.length > 0 ? Math.round((simpleIndex[simpleIndex.length - 1] - 100) * 100) / 100 : null,
+          hasReturn && simpleIndex.length > 0 ? Math.round((simpleIndex[simpleIndex.length - 1] - 100) * 100) / 100 : undefined,
         // §82.1 — declared in the contract since D86 but never returned here, so
         // the SPA had nothing to render a TWR p.a. tile from.
         annualizedReturn: annualizedReturnPercent,
