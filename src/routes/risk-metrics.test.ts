@@ -153,6 +153,64 @@ describe("GET /:id/risk-metrics", () => {
     expect(body.moneyWeightedReturn).toBe(10)
   })
 
+  it("reports the window return, not the index level, when the window opens mid-history (#145)", async () => {
+    const { db, user, headers } = await makeHarness("rm-mwr-anchor")
+    const a = app(db)
+    const pf = await seedPortfolio(db, user.id)
+    // The stored index is 100-based over ALL history. A window opening at 1238.5
+    // and ending at 16132.29 moved 1202.57 %, not 16 032.29 %.
+    const days = calendarDays("2025-01-01", "2025-12-31")
+    const from = 1238.5
+    const to = 16132.29
+    for (const [i, d] of days.entries()) {
+      await db.insert(valueSnapshots).values({
+        portfolioId: pf.id,
+        snapshotDate: d,
+        value: "1000",
+        invested: "900",
+        netFlow: "0",
+        cumulativeMwr: String(from + ((to - from) * i) / (days.length - 1)),
+      })
+    }
+
+    const res = await a.request(`/api/portfolios/${pf.id}/risk-metrics?timeframe=ALL`, { headers })
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.moneyWeightedReturn).toBeCloseTo(1202.57, 2)
+    expect(body.moneyWeightedReturnWithheldReason).toBeNull()
+  })
+
+  it("withholds every rate when the window has no capital at all (#145)", async () => {
+    const { db, user, headers } = await makeHarness("rm-no-capital")
+    const a = app(db)
+    const pf = await seedPortfolio(db, user.id)
+    // The #268 shape: purchases raise `value` with no cash behind them.
+    const days = calendarDays("2025-01-01", "2025-12-31")
+    for (const [i, d] of days.entries()) {
+      await db.insert(valueSnapshots).values({
+        portfolioId: pf.id,
+        snapshotDate: d,
+        value: String(1000 + i * 90),
+        invested: "0",
+        netFlow: "0",
+        cumulativeTwr: String(1238.5 + i * 40),
+        cumulativeMwr: String(1238.5 + i * 40),
+      })
+    }
+
+    const res = await a.request(`/api/portfolios/${pf.id}/risk-metrics?timeframe=ALL`, { headers })
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.moneyWeightedReturn).toBeNull()
+    expect(body.moneyWeightedReturnWithheldReason).toBe("no_capital")
+    expect(body.annualizedReturn).toBeNull()
+    expect(body.annualizedReturnWithheldReason).toBe("no_capital")
+    expect(body.periodReturnPercent).toBe(0)
+    // No measured dispersion on a series that claims no return.
+    expect(body.volatility).toBe(0)
+    expect(body.maxDrawdown).toBe(0)
+  })
+
   it("returns null moneyWeightedReturn when no snapshots exist", async () => {
     const { db, user, headers } = await makeHarness("rm-nomwr")
     const a = app(db)

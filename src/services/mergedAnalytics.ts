@@ -351,7 +351,10 @@ export function buildMergedPerformance(series: MergedPoint[], income = 0, realiz
   const last = series[series.length - 1]
   const totalValue = last?.value ?? 0
   const capitalBasis = last?.invested ?? 0
-  const totalReturn = totalValue - capitalBasis
+  // #146 — same rule as the per-portfolio route: with no capital recorded the
+  // contract's non-nullable `totalReturn` can only honestly carry 0, not the
+  // whole portfolio value as a return.
+  const totalReturn = capitalBasis > 0 ? totalValue - capitalBasis : 0
   const totalReturnPercent = capitalBasis > 0 ? (totalReturn / capitalBasis) * 100 : 0
 
   // portfoliost#211 — a return series needs capital at its start.

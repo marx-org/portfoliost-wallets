@@ -605,6 +605,10 @@ describe("#211: the return series anchors on capital, not on an unfunded opening
     expect(perf.xirrWithheldReason).toBe("no_capital")
     // Nothing was ever invested, so no index is claimed at all.
     expect(perf.timeSeries.every((p) => p.cumulativeTwr === undefined)).toBe(true)
+    // #146 — and the money line cannot call the whole value a return either.
+    expect(perf.capitalBasis).toBe(0)
+    expect(perf.totalReturn).toBe(0)
+    expect(perf.totalReturnPercent).toBe(0)
   })
 
   it("changes nothing for a series that starts with capital", () => {

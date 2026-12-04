@@ -20,6 +20,9 @@ import {
   periodReturnPercent,
   annualizedReturnWithheldReason,
   buildMonthlyReturns,
+  firstCapitalIndex,
+  reanchor,
+  indexPoints,
 } from "./index.js"
 
 describe("buildSimple", () => {
@@ -174,5 +177,52 @@ describe("buildMonthlyReturns", () => {
     expect(out[0]).toEqual({ month: "2024-01", returnPercent: 0 })
     expect(out[1]).toEqual({ month: "2024-02", returnPercent: 10 })
     expect(out[2].returnPercent).toBeCloseTo(-10, 6)
+  })
+
+  // #268 — the index is 100-based over ALL history, so a window that opens
+  // mid-history starts at some level L ≠ 100. Seeding the accumulator with a
+  // hardcoded 100 read the first month's index LEVEL as its return: a December
+  // that moved 1238.5 → 1273.92 (+2.86 %) rendered as `1173,92 %`.
+  it("measures the first month from its own opening point, not from 100", () => {
+    const series = [
+      { date: "2025-12-03", cumulativeTwr: 1238.5 },
+      { date: "2025-12-31", cumulativeTwr: 1273.92 },
+      { date: "2026-01-31", cumulativeTwr: 1282.86 },
+    ]
+    const out = buildMonthlyReturns(series)
+    expect(out[0]).toEqual({ month: "2025-12", returnPercent: 2.86 })
+    expect(out[1]).toEqual({ month: "2026-01", returnPercent: 0.7 })
+  })
+})
+describe("capital anchor (#145/#146)", () => {
+  it("finds the first day the portfolio actually holds capital", () => {
+    const rows = [
+      { value: "0", invested: "0" },
+      { value: "500", invested: "0" }, // value with no money behind it
+      { value: "1000", invested: "900" },
+    ]
+    expect(firstCapitalIndex(rows)).toBe(2)
+    expect(firstCapitalIndex([{ value: "100", invested: "0" }])).toBe(-1)
+  })
+
+  it("re-bases a window by ratio so the anchor day reads 100", () => {
+    // 1238.5 → 16132.29 over the window is a 1202.57 % period return, and the
+    // intermediate point 1273.92 is 102.86 on the anchored index.
+    expect(reanchor([1238.5, 1273.92, 16132.29])).toEqual([100, 102.86, 1302.57])
+    expect(reanchor([100, 110])).toEqual([100, 110])
+    // An unanchorable base means no point in the window supports a return.
+    expect(reanchor([0, 120])).toEqual([null, null])
+    expect(reanchor([null, 120])).toEqual([null, null])
+  })
+
+  it("drops a date together with its null index point", () => {
+    // Annualising index[0] against dates[0] when they come from different rows
+    // measures the wrong span, so the pairs must travel together.
+    expect(
+      indexPoints([100, null, 120], ["2025-01-01", "2025-01-02", "2025-01-03"]),
+    ).toEqual([
+      { index: 100, date: "2025-01-01" },
+      { index: 120, date: "2025-01-03" },
+    ])
   })
 })

@@ -134,6 +134,51 @@ describe("GET /:id/analytics — benchmarks (D46/D48)", () => {
     expect(b.timeSeries).toHaveLength(5)
   })
 
+  it("mirrors the benchmark from the capital anchor, not an unfunded prefix (#146)", async () => {
+    const { db, user, headers } = await makeHarness("abe-anchor")
+    const a = app(db)
+    const pf = await seedPortfolio(db, user.id)
+    const prefix = calendarDays("2026-01-01", "2026-01-31")
+    const funded = calendarDays("2026-02-01", "2026-02-05")
+    for (const d of prefix) {
+      await db.insert(valueSnapshots).values({
+        portfolioId: pf.id, snapshotDate: d, value: "1000", invested: "0", netFlow: "0",
+      })
+    }
+    for (const d of funded) {
+      await db.insert(valueSnapshots).values({
+        portfolioId: pf.id, snapshotDate: d, value: "1200", invested: "900", netFlow: "0",
+      })
+    }
+    mockPriceBars({ SPY: { dates: funded, closes: funded.map((_, i) => 100 + i * 10) } })
+
+    const res = await a.request(`/api/portfolios/${pf.id}/analytics?timeframe=ALL&benchmarks=SPY`, { headers })
+    const b = (await res.json()).benchmarks[0]
+    // The mirror starts on the day the portfolio's own return series starts, and
+    // is seeded with that day's value: 1200 at a 100 close is 12 units, so the
+    // second day (close 110) is 1320.
+    expect(b.timeSeries).toHaveLength(funded.length)
+    expect(b.absoluteTimeSeries[0].value).toBe(1200)
+    expect(b.absoluteTimeSeries[1].value).toBeCloseTo(1320, 2)
+  })
+
+  it("returns no benchmarks when the window has no capital to mirror (#146)", async () => {
+    const { db, user, headers } = await makeHarness("abe-no-capital")
+    const a = app(db)
+    const pf = await seedPortfolio(db, user.id)
+    const days = calendarDays("2026-01-01", "2026-01-10")
+    for (const d of days) {
+      await db.insert(valueSnapshots).values({
+        portfolioId: pf.id, snapshotDate: d, value: "1000", invested: "0", netFlow: "0",
+      })
+    }
+    mockPriceBars({ SPY: { dates: days, closes: days.map((_, i) => 100 + i * 10) } })
+
+    const res = await a.request(`/api/portfolios/${pf.id}/analytics?timeframe=ALL&benchmarks=SPY`, { headers })
+    const body = await res.json()
+    expect(body.benchmarks).toEqual([])
+  })
+
   it("returns the absolute mirror with a visible mid-period deposit step", async () => {
     const { db, user, headers } = await makeHarness("abe-absolute-deposit")
     const a = app(db)
@@ -611,6 +656,114 @@ describe("GET /:id/analytics — performance.annualizedReturn (§82.1)", () => {
     })()
     expect(p.timeWeightedReturn).toBe(10)
     expect(p.annualizedReturn).toBe(10) // equal only because the span IS a year
+  })
+
+  it("re-anchors a window that opens mid-history: the period return is last/first, not last−100 (#268)", async () => {
+    // The stored index is 100-based over ALL history, so a window that starts
+    // later opens at some level L ≠ 100. Reading `last − 100` reported the
+    // index level as a return (16 032,29 % where the period return was
+    // 1 202,57 %). The response re-anchors on the window's first capital day.
+    const p = await (async () => {
+      const { db, user, headers } = await makeHarness("ann-reanchor")
+      const pf = await seedPortfolio(db, user.id)
+      await seedTwr(db, pf.id, daysFrom("2025-01-01", 366), 1238.5, 16132.29)
+      const res = await app(db).request(`/api/portfolios/${pf.id}/analytics?timeframe=ALL`, { headers })
+      return (await res.json()).performance as {
+        timeWeightedReturn: number
+        annualizedReturn: number
+        timeSeries: Array<{ cumulativeTwr?: number }>
+      }
+    })()
+    expect(p.timeWeightedReturn).toBeCloseTo(1202.57, 2)
+    expect(p.annualizedReturn).toBeCloseTo(1202.57, 2)
+    // 100 at the window's opening capital day, not 1238.5.
+    expect(p.timeSeries[0].cumulativeTwr).toBe(100)
+  })
+
+  it("withholds every return when the window has no capital at all (#268)", async () => {
+    // PROD f7f11a97… ("V: Portfel TT"): a virtual portfolio whose trades have
+    // no cash behind them. `invested` is 0 on every day while `value` climbs
+    // with each purchase, so `buildTwr` books the acquisitions as gains and
+    // the tile read `TWR p.a. +1202,57 %` for a portfolio down 12,8 %.
+    const { db, user, headers } = await makeHarness("ann-no-capital")
+    const pf = await seedPortfolio(db, user.id)
+    const dates = daysFrom("2025-01-01", 366)
+    for (let i = 0; i < dates.length; i++) {
+      await db.insert(valueSnapshots).values({
+        portfolioId: pf.id,
+        snapshotDate: dates[i],
+        value: String(1000 + i * 90), // purchases inflate the value
+        invested: "0", // …with no money behind them
+        netFlow: "0",
+        cumulativeTwr: String(1238.5 + i * 40),
+        cumulativeMwr: String(1238.5 + i * 40),
+        cumulativeSimple: String(1238.5 + i * 40),
+      })
+    }
+    const res = await app(db).request(`/api/portfolios/${pf.id}/analytics?timeframe=ALL`, { headers })
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.performance.annualizedReturn).toBeNull()
+    expect(body.performance.annualizedReturnWithheldReason).toBe("no_capital")
+    expect(body.performance.timeWeightedReturn).toBeNull()
+    expect(body.performance.moneyWeightedReturn).toBeNull()
+    expect(body.performance.simpleReturnPercent).toBeUndefined()
+    expect(body.performance.xirr).toBeNull()
+    expect(body.performance.xirrWithheldReason).toBe("no_capital")
+    // #146 — with a zero capital basis the money line cannot claim the whole
+    // value as a return either.
+    expect(body.performance.capitalBasis).toBe(0)
+    expect(body.performance.totalReturn).toBe(0)
+    expect(body.performance.totalReturnPercent).toBe(0)
+    // No return is claimed on any day, but the levels stay on the series.
+    expect(body.performance.timeSeries.every((p: { cumulativeTwr?: number }) => p.cumulativeTwr === undefined)).toBe(true)
+    expect(body.performance.timeSeries[0].value).toBe(1000)
+  })
+
+  it("carries pre-capital days as levels on a flat 100 baseline and measures from the anchor (#146)", async () => {
+    const { db, user, headers } = await makeHarness("ann-prefix")
+    const pf = await seedPortfolio(db, user.id)
+    const prefix = daysFrom("2025-01-01", 31)
+    const funded = daysFrom("2025-02-01", 120)
+    for (const d of prefix) {
+      await db.insert(valueSnapshots).values({
+        portfolioId: pf.id,
+        snapshotDate: d,
+        value: "1000",
+        invested: "0",
+        netFlow: "0",
+        cumulativeTwr: "1238.5",
+        cumulativeMwr: "1238.5",
+        cumulativeSimple: "1238.5",
+      })
+    }
+    for (let i = 0; i < funded.length; i++) {
+      const idx = 1238.5 + ((16132.29 - 1238.5) * i) / (funded.length - 1)
+      await db.insert(valueSnapshots).values({
+        portfolioId: pf.id,
+        snapshotDate: funded[i],
+        value: "1200",
+        invested: "900",
+        netFlow: "0",
+        cumulativeTwr: String(idx),
+        cumulativeMwr: String(idx),
+        cumulativeSimple: String(idx),
+      })
+    }
+    const res = await app(db).request(`/api/portfolios/${pf.id}/analytics?timeframe=ALL`, { headers })
+    const perf = (await res.json()).performance as {
+      timeSeries: Array<{ date: string; value: number; cumulativeTwr?: number }>
+      timeWeightedReturn: number
+      monthlyReturns: Array<{ month: string; returnPercent: number }>
+    }
+    // The levels are still on the series, but they carry the baseline, not the
+    // stored all-history index level.
+    expect(perf.timeSeries[0].value).toBe(1000)
+    expect(perf.timeSeries[0].cumulativeTwr).toBe(100)
+    expect(perf.timeWeightedReturn).toBeCloseTo(1202.57, 2)
+    // Months before the anchor have no return to report, so they are not rows —
+    // the same shape `mergedAnalytics` produces.
+    expect(perf.monthlyReturns[0].month).toBe("2025-02")
   })
 })
 
