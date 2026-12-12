@@ -7,6 +7,7 @@ import {
   portfolios,
   positions,
   positionPortfolios,
+  positionLabels,
   portfolioTransactions,
   shares,
   valueSnapshots,
@@ -114,27 +115,79 @@ function serializePortfolio(p: typeof portfolios.$inferSelect) {
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
-async function computeMetrics(db: DB, portfolioId: string) {
-  const [posCounts] = await db
-    .select({
-      total: drizzleCount(),
-      open: sql<number>`count(*) filter (where ${positions.isOpen} = true)::int`,
-    })
-    .from(positions)
-    .where(positionInPortfolio(portfolioId))
+/** Normalize a raw `db.execute` result to rows (PGlite returns `{ rows }`, postgres-js the array). */
+function rowsOf<T>(result: unknown): T[] {
+  if (Array.isArray(result)) return result as T[]
+  const r = result as { rows?: unknown }
+  return (Array.isArray(r?.rows) ? r.rows : []) as T[]
+}
 
-  const [txSums] = await db
-    .select({
-      realizedGainLoss: sql<string>`coalesce(sum(${portfolioTransactions.realizedGainLoss}) filter (where ${portfolioTransactions.type} = 'SELL'), 0)`,
-      income: sql<string>`coalesce(sum(${portfolioTransactions.totalAmount}) filter (where ${portfolioTransactions.type} = 'DIVIDEND'), 0)`,
-    })
-    .from(portfolioTransactions)
-    .where(transactionInPortfolio(portfolioId))
+/**
+ * Position counts and transaction sums for many portfolios in two grouped
+ * queries, instead of two queries per portfolio. Membership is exactly
+ * `positionInPortfolio` / `transactionInPortfolio` (db/position-membership.ts):
+ * `position_portfolios` for casual portfolios, plus the position labels of a
+ * virtual portfolio's label. The union removes a position reachable by both.
+ */
+async function loadMetricInputs(db: DB, portfolioIds: string[], withSums = true) {
+  const counts = new Map<string, { total: number; open: number }>()
+  const sums = new Map<string, { realizedGainLoss: number; income: number }>()
+  if (portfolioIds.length === 0) return { counts, sums }
+  const ids = sql.join(portfolioIds.map((id) => sql`${id}`), sql`, `)
 
-  const realized = Number(txSums?.realizedGainLoss ?? 0)
-  const income = Number(txSums?.income ?? 0)
-  const positionCount = posCounts?.total ?? 0
-  const openPositions = posCounts?.open ?? 0
+  const posRows = rowsOf<{ portfolio_id: string; total: number; open: number }>(
+    await db.execute(sql`
+      select m.portfolio_id,
+             count(*)::int as total,
+             count(*) filter (where ${positions.isOpen} = true)::int as open
+      from (
+        select ${positionPortfolios.portfolioId} as portfolio_id, ${positionPortfolios.positionId} as position_id
+        from ${positionPortfolios}
+        where ${positionPortfolios.portfolioId} in (${ids})
+        union
+        select vp.id as portfolio_id, vpl.position_id as position_id
+        from ${portfolios} vp
+        inner join ${positionLabels} vpl on vpl.label_id = vp.label_id
+        where vp.is_virtual = true and vp.id in (${ids})
+      ) m
+      inner join ${positions} on ${positions.id} = m.position_id
+      group by m.portfolio_id
+    `),
+  )
+  for (const r of posRows) counts.set(r.portfolio_id, { total: Number(r.total), open: Number(r.open) })
+  if (!withSums) return { counts, sums }
+
+  const txRows = rowsOf<{ portfolio_id: string; realized: string | null; income: string | null }>(
+    await db.execute(sql`
+      select pf.id as portfolio_id,
+             coalesce(sum(${portfolioTransactions.realizedGainLoss}) filter (where ${portfolioTransactions.type} = 'SELL'), 0) as realized,
+             coalesce(sum(${portfolioTransactions.totalAmount}) filter (where ${portfolioTransactions.type} = 'DIVIDEND'), 0) as income
+      from ${portfolios} pf
+      inner join ${portfolioTransactions}
+        on ${portfolioTransactions.portfolioId} = pf.id
+        or (
+          pf.is_virtual = true
+          and exists (
+            select 1 from ${positionLabels} vpl
+            where vpl.label_id = pf.label_id and vpl.position_id = ${portfolioTransactions.positionId}
+          )
+        )
+      where pf.id in (${ids})
+      group by pf.id
+    `),
+  )
+  for (const r of txRows) sums.set(r.portfolio_id, { realizedGainLoss: Number(r.realized ?? 0), income: Number(r.income ?? 0) })
+  return { counts, sums }
+}
+
+function metricsFrom(
+  counts: { total: number; open: number } | undefined,
+  sums: { realizedGainLoss: number; income: number } | undefined,
+) {
+  const realized = sums?.realizedGainLoss ?? 0
+  const income = sums?.income ?? 0
+  const positionCount = counts?.total ?? 0
+  const openPositions = counts?.open ?? 0
 
   return {
     positionCount,
@@ -157,6 +210,15 @@ async function computeMetrics(db: DB, portfolioId: string) {
     capitalBasisSuppressedReason: null,
     capitalBasisReturnBasisKind: "inception",
   }
+}
+
+async function computeMetricsMany(db: DB, portfolioIds: string[]) {
+  const { counts, sums } = await loadMetricInputs(db, portfolioIds)
+  return new Map(portfolioIds.map((id) => [id, metricsFrom(counts.get(id), sums.get(id))]))
+}
+
+async function computeMetrics(db: DB, portfolioId: string) {
+  return (await computeMetricsMany(db, [portfolioId])).get(portfolioId)!
 }
 
 // ── Analytics helpers ───────────────────────────────────────────────────
@@ -239,9 +301,10 @@ export function createPortfolioRoutes(db?: DB) {
 
     // §29 — one request-local FX cache shared by every portfolio's cash replay.
     const fxCache = new Map<string, number>()
+    const metricsById = await computeMetricsMany(database, rows.map((p) => p.id))
     const result = await Promise.all(
       rows.map(async (p) => {
-        const metrics = await computeMetrics(database, p.id)
+        const metrics = metricsById.get(p.id)!
         let currentValue = Number(p.currentValue)
         if (p.isVirtual) {
           const virtualPositions = await database
@@ -289,19 +352,11 @@ export function createPortfolioRoutes(db?: DB) {
       .where(eq(portfolios.userId, identity.id))
       .orderBy(sql`${portfolios.createdAt} DESC`)
 
-    const result = await Promise.all(
-      rows.map(async (p) => {
-        const [cnt] = await database
-          .select({ count: drizzleCount() })
-          .from(positions)
-          .where(positionInPortfolio(p.id))
-
-        return {
-          ...serializePortfolio(p),
-          positionCount: cnt?.count ?? 0,
-        }
-      }),
-    )
+    const { counts } = await loadMetricInputs(database, rows.map((p) => p.id), false)
+    const result = rows.map((p) => ({
+      ...serializePortfolio(p),
+      positionCount: counts.get(p.id)?.total ?? 0,
+    }))
 
     return c.json(result)
   })
