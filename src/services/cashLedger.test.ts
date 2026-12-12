@@ -276,6 +276,68 @@ describe("#64: INTEREST, FEE and FX_CONVERSION in the replay", () => {
     expect(withoutShared).toBe(2)
     expect(shared.size).toBe(1)
   })
+
+  it("single-flight: concurrent replays of one portfolio share the work and get independent Maps", async () => {
+    await ext({ type: "DEPOSIT", amount: 100, currency: "USD", transactionDate: "2024-01-01" })
+    const fetchMock = globalThis.fetch as unknown as { mock: { calls: unknown[] } }
+
+    // Each caller brings its own empty request-local cache, as two HTTP requests
+    // would. The process-wide FX cache already shares the rate fetches, so the
+    // thing single-flight must prove is that the ledger rows are read once.
+    const selects = vi.spyOn(h.db, "select")
+    const [a, b] = await Promise.all([
+      cashBalances(h.db, null, portfolioId, undefined, new Map()),
+      cashBalances(h.db, null, portfolioId, undefined, new Map()),
+    ])
+    const balanceSelects = selects.mock.calls.length
+    expect(a).toEqual(b)
+    expect(a).not.toBe(b)
+    a.set("USD", 999)
+    expect(b.get("USD")).toBe(100)
+
+    selects.mockClear()
+    await cashBalances(h.db, null, portfolioId, undefined, new Map())
+    expect(balanceSelects).toBe(selects.mock.calls.length) // two concurrent = the cost of one
+
+    selects.mockClear()
+    const [x, y] = await Promise.all([
+      externalCashInvested(h.db, null, portfolioId, "PLN", undefined, new Map()),
+      externalCashInvested(h.db, null, portfolioId, "PLN", undefined, new Map()),
+    ])
+    const extSelects = selects.mock.calls.length
+    expect(x).toBe(y)
+    selects.mockClear()
+    await externalCashInvested(h.db, null, portfolioId, "PLN", undefined, new Map())
+    expect(extSelects).toBe(selects.mock.calls.length)
+    selects.mockRestore()
+  })
+
+  it("single-flight: nothing is served after the replay settled — a new row shows up on the next call", async () => {
+    await ext({ type: "DEPOSIT", amount: 100, currency: "USD", transactionDate: "2024-01-01" })
+    expect((await cashBalances(h.db, null, portfolioId)).get("USD")).toBe(100)
+    const first = await externalCashInvested(h.db, null, portfolioId, "PLN")
+
+    await ext({ type: "DEPOSIT", amount: 50, currency: "USD", transactionDate: "2024-01-02" })
+    expect((await cashBalances(h.db, null, portfolioId)).get("USD")).toBe(150)
+    expect(await externalCashInvested(h.db, null, portfolioId, "PLN")).toBeGreaterThan(first)
+  })
+
+  it("single-flight: a failing replay reaches every waiter and is not kept", async () => {
+    await ext({ type: "DEPOSIT", amount: 100, currency: "USD", transactionDate: "2024-01-01" })
+    const fetchMock = vi.fn().mockRejectedValue(new Error("ECONNREFUSED"))
+    vi.stubGlobal("fetch", fetchMock)
+    clearFxCache()
+    const strict = { strict: true }
+    const results = await Promise.allSettled([
+      externalCashInvested(h.db, null, portfolioId, "PLN", strict, new Map()),
+      externalCashInvested(h.db, null, portfolioId, "PLN", strict, new Map()),
+    ])
+    expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"])
+
+    mockInstrumentsFx({ table: { USD: 1.08, PLN: 4.3 }, asOf: "2024-01-01" })
+    clearFxCache()
+    await expect(externalCashInvested(h.db, null, portfolioId, "PLN", strict)).resolves.toBeGreaterThan(0)
+  })
 })
 
 describe("cashBalances", () => {

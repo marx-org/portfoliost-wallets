@@ -477,6 +477,26 @@ async function settlementExBase(
 }
 
 /**
+ * Single-flight for the cash replays. `/api/portfolios` and `/total-metrics` are
+ * fetched together and each replays every portfolio's ledger; while one replay
+ * is in flight a second caller for the same portfolio awaits it instead of
+ * starting its own. The entry is dropped the moment the promise settles — no
+ * TTL, so nothing is ever served after the work has finished, and a rejection
+ * reaches every waiter and is not kept.
+ */
+const replayInFlight = new Map<string, Promise<unknown>>()
+
+function singleFlight<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const existing = replayInFlight.get(key)
+  if (existing) return existing as Promise<T>
+  const p: Promise<T> = run().finally(() => {
+    if (replayInFlight.get(key) === p) replayInFlight.delete(key)
+  })
+  replayInFlight.set(key, p)
+  return p
+}
+
+/**
  * Cash balances as of `asOf` (YYYY-MM-DD; trades with `executedAt ≤ asOf
  * end-of-day`, external rows with `transaction_date ≤ asOf` — no asOf = latest).
  * A portfolio with a settlement currency returns a single balance in that
@@ -484,7 +504,7 @@ async function settlementExBase(
  * dated FX rate otherwise, for each trade principal, fee and external cash
  * effect. A portfolio with none returns each currency in its own units.
  */
-export async function cashBalances(
+async function cashBalancesReplay(
   db: DB,
   authToken: string | null,
   portfolioId: string,
@@ -598,6 +618,21 @@ export async function cashBalances(
   }
 
   return balances
+}
+
+export async function cashBalances(
+  db: DB,
+  authToken: string | null,
+  portfolioId: string,
+  asOf?: string,
+  /** §29 — shared request-local FX cache; omit for a call-local one. */
+  cache: Map<string, number> = new Map(),
+): Promise<Map<string, number>> {
+  const balances = await singleFlight(`cash:${portfolioId}:${asOf ?? ""}`, () =>
+    cashBalancesReplay(db, authToken, portfolioId, asOf, cache),
+  )
+  // Callers mutate and keep the result; each gets its own copy.
+  return new Map(balances)
 }
 
 /** Enumerate every calendar date in [from, to] inclusive (YYYY-MM-DD). */
@@ -898,7 +933,7 @@ export async function rateToBase(
  * "money put in" with "capital at risk" is what got `ADJUSTMENT` into trouble
  * (§89.5).
  */
-export async function externalCashInvested(
+async function externalCashInvestedReplay(
   db: DB,
   authToken: string | null,
   portfolioId: string,
@@ -943,4 +978,19 @@ export async function externalCashInvested(
     debugLog(`cash-invested pf=${portfolioId} base=${base} rows=${rows.length} strict=${opts.strict === true} | ${fmtCcyRateMap(legs)} | total=${total.toFixed(2)}`)
   }
   return total
+}
+
+export async function externalCashInvested(
+  db: DB,
+  authToken: string | null,
+  portfolioId: string,
+  baseCurrency: string,
+  /** §63.10 — see {@link cashBalanceSeries}. */
+  opts: { strict?: boolean } = {},
+  /** §29 — shared request-local FX cache; omit for a call-local one. */
+  cache: Map<string, number> = new Map(),
+): Promise<number> {
+  return singleFlight(`ext:${portfolioId}:${baseCurrency.toUpperCase()}:${opts.strict === true}`, () =>
+    externalCashInvestedReplay(db, authToken, portfolioId, baseCurrency, opts, cache),
+  )
 }
