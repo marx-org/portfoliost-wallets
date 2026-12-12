@@ -106,6 +106,40 @@ export class InstrumentsUnavailableError extends Error {
   }
 }
 
+/**
+ * Process-wide cache of resolved pair rates, shared across requests and users
+ * (an FX rate is not per-user). The overview endpoints replay the cash ledger
+ * and ask for one dated pair per event — hundreds per page load, sequentially —
+ * and a past date's rate does not change, so asking again is pure latency.
+ * In-flight promises are stored too, so two parallel requests share one fetch.
+ * Failures and "no rate" answers are never kept: they are retried next time.
+ */
+const FX_DATED_TTL_MS = 60 * 60 * 1000
+const FX_LATEST_TTL_MS = 5 * 60 * 1000
+const fxCache = new Map<string, { expires: number; value: Promise<FxRateResult | null> }>()
+
+export function clearFxCache(): void {
+  fxCache.clear()
+}
+
+async function fetchFxRate(
+  authToken: string | null | undefined,
+  url: string,
+): Promise<FxRateResult | null> {
+  let res: Response
+  try {
+    res = await fetch(url, { headers: instrumentsAuthHeaders(authToken) })
+  } catch (e) {
+    throw new InstrumentsUnavailableError(null, url, e)
+  }
+  if (!res.ok) throw new InstrumentsUnavailableError(res.status, url)
+  const body = (await res.json()) as Partial<FxRateResult>
+  if (typeof body.rate === "number" && typeof body.asOf === "string") {
+    return { rate: body.rate, asOf: body.asOf }
+  }
+  return null
+}
+
 /** Resolved pair rate with server-side carry-forward (weekends/holidays). */
 export async function resolvedFxRate(
   authToken: string | null | undefined,
@@ -129,25 +163,32 @@ export async function resolvedFxRate(
   const q = new URLSearchParams({ from: from.toUpperCase(), to: to.toUpperCase() })
   if (date) q.set("date", date)
   const url = `${base}/api/internal/fx-rates?${q}`
-  let res: Response
+
+  const now = Date.now()
+  let entry = fxCache.get(url)
+  if (!entry || entry.expires <= now) {
+    const value = fetchFxRate(authToken, url)
+    entry = { expires: now + (date ? FX_DATED_TTL_MS : FX_LATEST_TTL_MS), value }
+    fxCache.set(url, entry)
+    const drop = () => {
+      if (fxCache.get(url) === entry) fxCache.delete(url)
+    }
+    value.then((r) => r ?? drop(), drop)
+  }
+
   try {
-    res = await fetch(url, { headers: instrumentsAuthHeaders(authToken) })
+    return await entry.value
   } catch (e) {
     // "no rate for this pair" degrades 1:1; "could not ask" does not.
-    if (opts.strict) throw new InstrumentsUnavailableError(null, url, e)
-    console.warn(`[fx] ${url} unreachable:`, e instanceof Error ? e.message : e)
+    if (opts.strict) throw e
+    if (e instanceof InstrumentsUnavailableError && e.status !== null) {
+      console.warn(`[fx] ${url} -> HTTP ${e.status}; degrading 1:1`)
+    } else {
+      const cause = e instanceof InstrumentsUnavailableError ? e.cause : e
+      console.warn(`[fx] ${url} unreachable:`, cause instanceof Error ? cause.message : cause)
+    }
     return null
   }
-  if (!res.ok) {
-    if (opts.strict) throw new InstrumentsUnavailableError(res.status, url)
-    console.warn(`[fx] ${url} -> HTTP ${res.status}; degrading 1:1`)
-    return null
-  }
-  const body = (await res.json()) as Partial<FxRateResult>
-  if (typeof body.rate === "number" && typeof body.asOf === "string") {
-    return { rate: body.rate, asOf: body.asOf }
-  }
-  return null
 }
 
 /**

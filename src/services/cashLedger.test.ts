@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm"
 import { makeHarness, type Harness } from "../routes/test-utils.js"
 import { portfolios, portfolioTransactions, portfolioCashTransactions } from "../db/schema.js"
 import { mockInstrumentsFx, unmockInstrumentsFx } from "../test-fx-mock.js"
+import { clearFxCache } from "./instruments-fx.js"
 import { crossRate } from "@marx-org/contracts/fx"
 import {
   tradeCashEffects,
@@ -254,14 +255,20 @@ describe("#64: INTEREST, FEE and FX_CONVERSION in the replay", () => {
     await ext({ type: "DEPOSIT", amount: 100, currency: "USD", transactionDate: "2024-01-01" })
     const fetchMock = globalThis.fetch as unknown as { mock: { calls: unknown[] } }
 
+    // The process-wide cache in resolvedFxRate would hide the request-local
+    // layer under test, so it is emptied before each call here.
     const shared = new Map<string, number>()
     fetchMock.mock.calls.length = 0
+    clearFxCache()
     await externalCashInvested(h.db, null, portfolioId, "PLN", undefined, shared)
+    clearFxCache()
     await externalCashInvested(h.db, null, portfolioId, "PLN", undefined, shared)
     const withShared = fetchMock.mock.calls.length
 
     fetchMock.mock.calls.length = 0
+    clearFxCache()
     await externalCashInvested(h.db, null, portfolioId, "PLN")
+    clearFxCache()
     await externalCashInvested(h.db, null, portfolioId, "PLN")
     const withoutShared = fetchMock.mock.calls.length
 

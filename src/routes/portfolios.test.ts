@@ -1147,4 +1147,53 @@ describe("§29 request-local FX cache", () => {
       unmockInstrumentsFx()
     }
   })
+
+  it("a second overview load is answered from the cross-request FX cache with the same bodies", async () => {
+    const h = await makeHarness()
+    const a = app(h.db)
+    mockInstrumentsFx({ table: { USD: 1.08, PLN: 4.3 }, asOf: "2024-01-01" })
+    try {
+      const created = await a.request("/api/portfolios", {
+        method: "POST",
+        headers: h.headers,
+        body: JSON.stringify({ name: "A", baseCurrency: "PLN" }),
+      })
+      const p = await created.json()
+      await h.db.insert(portfolioCashTransactions).values({
+        userId: h.user.id,
+        portfolioId: p.id,
+        type: "DEPOSIT",
+        amount: "100",
+        currency: "USD",
+        transactionDate: "2024-01-01",
+      })
+
+      const fetchMock = globalThis.fetch as unknown as { mock: { calls: unknown[] } }
+      const fxCalls = () =>
+        fetchMock.mock.calls.filter((c) => String((c as unknown[])[0]).includes("/api/internal/fx-rates")).length
+      const load = async () => {
+        const [list, total] = await Promise.all([
+          a.request("/api/portfolios", { headers: h.headers }),
+          a.request("/api/portfolios/total-metrics", { headers: h.headers }),
+        ])
+        expect(list.status).toBe(200)
+        expect(total.status).toBe(200)
+        return { list: await list.json(), total: await total.json() }
+      }
+
+      fetchMock.mock.calls.length = 0
+      const first = await load()
+      const firstCalls = fxCalls()
+      expect(firstCalls).toBeGreaterThan(0)
+
+      fetchMock.mock.calls.length = 0
+      const second = await load()
+      expect(fxCalls()).toBe(0)
+      expect(first.total.totalValue).toBe(second.total.totalValue)
+      expect(first.total.cashValue).toBe(second.total.cashValue)
+      expect(first.list.map((x: { cash: unknown }) => x.cash)).toEqual(second.list.map((x: { cash: unknown }) => x.cash))
+    } finally {
+      unmockInstrumentsFx()
+    }
+  })
 })
