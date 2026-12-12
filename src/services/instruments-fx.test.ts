@@ -3,6 +3,7 @@ import {
   FxRateUnavailableError,
   InstrumentsUnavailableError,
   UnknownCurrencyError,
+  clearFxCache,
   fxTo,
   instrumentsAuthHeaders,
   resolvedFxRate,
@@ -94,7 +95,7 @@ describe("resolvedFxRate — strict vs degrade", () => {
     expect((spy.mock.calls[0][1] as { headers: Record<string, string> }).headers).toEqual({
       "X-Service-Token": "s3cr3t",
     })
-    await resolvedFxRate("Bearer jwt", "PLN", "USD")
+    await resolvedFxRate("Bearer jwt", "PLN", "EUR")
     expect((spy.mock.calls[1][1] as { headers: Record<string, string> }).headers).toEqual({
       Authorization: "Bearer jwt",
     })
@@ -177,5 +178,97 @@ describe("fxTo — §66.4 never guesses a currency", () => {
     await expect(toBase("pln", 42)).resolves.toBe(42)
     expect(fetchSpy).not.toHaveBeenCalled()
     fetchSpy.mockRestore()
+  })
+})
+
+/**
+ * The overview endpoints ask for one dated pair per cash-ledger event, hundreds
+ * per page load. A past date's rate is immutable and an FX rate is not per-user,
+ * so the answer is kept across requests — and an in-flight fetch is shared so
+ * the two parallel endpoints do not both ask.
+ */
+describe("resolvedFxRate — cross-request cache", () => {
+  const prev = process.env.INSTRUMENTS_URL
+  const ok = (rate: number) => ({ ok: true, status: 200, json: async () => ({ rate, asOf: "2026-12-01" }) })
+
+  beforeEach(() => {
+    process.env.INSTRUMENTS_URL = "http://instruments.test"
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    if (prev === undefined) delete process.env.INSTRUMENTS_URL
+    else process.env.INSTRUMENTS_URL = prev
+  })
+
+  it("asks instruments once for the same dated pair, whoever asks", async () => {
+    const spy = vi.fn().mockResolvedValue(ok(4.2))
+    vi.stubGlobal("fetch", spy)
+    await expect(resolvedFxRate("Bearer a", "usd", "PLN", "2026-01-05")).resolves.toEqual({ rate: 4.2, asOf: "2026-12-01" })
+    await expect(resolvedFxRate("Bearer b", "USD", "pln", "2026-01-05")).resolves.toEqual({ rate: 4.2, asOf: "2026-12-01" })
+    expect(spy).toHaveBeenCalledTimes(1)
+  })
+
+  it("shares one in-flight fetch between concurrent callers", async () => {
+    const spy = vi.fn().mockResolvedValue(ok(4.2))
+    vi.stubGlobal("fetch", spy)
+    const [a, b] = await Promise.all([
+      resolvedFxRate("t", "USD", "PLN", "2026-01-05"),
+      resolvedFxRate("t", "USD", "PLN", "2026-01-05"),
+    ])
+    expect(a).toEqual(b)
+    expect(spy).toHaveBeenCalledTimes(1)
+  })
+
+  it("keeps a different date, pair or 'latest' apart", async () => {
+    const spy = vi.fn().mockResolvedValue(ok(1))
+    vi.stubGlobal("fetch", spy)
+    await resolvedFxRate("t", "USD", "PLN", "2026-01-05")
+    await resolvedFxRate("t", "USD", "PLN", "2026-01-06")
+    await resolvedFxRate("t", "EUR", "PLN", "2026-01-05")
+    await resolvedFxRate("t", "USD", "PLN")
+    expect(spy).toHaveBeenCalledTimes(4)
+  })
+
+  it("refetches after the TTL (dated 1 h, latest 5 min)", async () => {
+    vi.useFakeTimers()
+    const spy = vi.fn().mockResolvedValue(ok(1))
+    vi.stubGlobal("fetch", spy)
+    await resolvedFxRate("t", "USD", "PLN", "2026-01-05")
+    await resolvedFxRate("t", "USD", "PLN")
+    vi.advanceTimersByTime(6 * 60 * 1000)
+    await resolvedFxRate("t", "USD", "PLN", "2026-01-05")
+    await resolvedFxRate("t", "USD", "PLN")
+    expect(spy).toHaveBeenCalledTimes(3) // dated hit, latest refetched
+    vi.advanceTimersByTime(60 * 60 * 1000)
+    await resolvedFxRate("t", "USD", "PLN", "2026-01-05")
+    expect(spy).toHaveBeenCalledTimes(4)
+  })
+
+  it("never caches a failure: the next call asks again, and strict still throws", async () => {
+    const spy = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, status: 503, json: async () => ({}) })
+      .mockResolvedValue(ok(4.2))
+    vi.stubGlobal("fetch", spy)
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    await expect(resolvedFxRate("t", "USD", "PLN", "2026-01-05")).resolves.toBeNull()
+    await expect(resolvedFxRate("t", "USD", "PLN", "2026-01-05")).resolves.toEqual({ rate: 4.2, asOf: "2026-12-01" })
+    expect(spy).toHaveBeenCalledTimes(2)
+    warn.mockRestore()
+
+    clearFxCache()
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("ECONNREFUSED")))
+    await expect(resolvedFxRate("t", "USD", "PLN", "2026-01-05", { strict: true })).rejects.toBeInstanceOf(
+      InstrumentsUnavailableError,
+    )
+  })
+
+  it("never caches a 'no rate' answer", async () => {
+    const spy = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}) })
+    vi.stubGlobal("fetch", spy)
+    await expect(resolvedFxRate("t", "USD", "PLN", "2026-01-05")).resolves.toBeNull()
+    await expect(resolvedFxRate("t", "USD", "PLN", "2026-01-05")).resolves.toBeNull()
+    expect(spy).toHaveBeenCalledTimes(2)
   })
 })
