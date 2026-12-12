@@ -10,8 +10,10 @@ import {
   valueSnapshots,
   labels,
   positionLabels,
+  positionPortfolios,
 } from "../db/schema.js"
 import { sql } from "drizzle-orm"
+import { positionInPortfolio, transactionInPortfolio } from "../db/position-membership.js"
 import { __resetBackfillRunnerForTests, __backfillRunnerEnqueuedForTests } from "../services/backfill-runner.js"
 import { mockInstrumentsFx, unmockInstrumentsFx } from "../test-fx-mock.js"
 import { crossRate } from "@marx-org/contracts/fx"
@@ -169,6 +171,74 @@ describe("Portfolio CRUD (§15 Phase B)", () => {
     expect((await transactionsRes.json()).total).toBe(1)
     const write = await a.request(`/api/portfolios/${virtual.id}/transactions`, { method: "POST", headers: h.headers, body: "{}" })
     expect(write.status).toBe(409)
+  })
+
+  it("list metrics come from grouped queries and match the per-portfolio membership predicates", async () => {
+    const h = await makeHarness()
+    const a = app(h.db)
+    const labelId = "44444444-4444-4444-8444-444444444444"
+    await h.db.insert(labels).values({ id: labelId, userId: "user-1", name: "Tech", color: "#000000" })
+    const mk = async (body: Record<string, unknown>) =>
+      (await (await a.request("/api/portfolios", { method: "POST", headers: h.headers, body: JSON.stringify({ baseCurrency: "USD", ...body }) })).json()) as { id: string }
+    const one = await mk({ name: "One" })
+    const two = await mk({ name: "Two" })
+    const empty = await mk({ name: "Empty" })
+    const virtual = await mk({ name: "Virtual", isVirtual: true, labelId })
+
+    const open = await insertPosition(h.db, { userId: h.user.id, portfolioId: one.id, symbol: "AAPL", quantity: "2", averageCostBasis: "100", instrumentCurrency: "USD" })
+    const closed = await insertPosition(h.db, { userId: h.user.id, portfolioId: one.id, symbol: "MSFT", quantity: "0", averageCostBasis: "100", instrumentCurrency: "USD", isOpen: false })
+    // shared: a position that belongs to both casual portfolios, and is also labelled
+    const shared = await insertPosition(h.db, { userId: h.user.id, portfolioId: one.id, symbol: "NVDA", quantity: "1", averageCostBasis: "50", instrumentCurrency: "USD" })
+    await h.db.insert(positionPortfolios).values({ positionId: shared.id, portfolioId: two.id })
+    await h.db.insert(positionLabels).values([
+      { positionId: shared.id, labelId },
+      { positionId: open.id, labelId },
+    ])
+    const tx = (portfolioId: string, positionId: string, type: "SELL" | "DIVIDEND", amount: string, realized?: string) =>
+      h.db.insert(portfolioTransactions).values({
+        userId: h.user.id, portfolioId, positionId, type, instrumentSymbol: "X", quantity: "1", price: amount,
+        currency: "USD", totalAmount: amount, ...(realized ? { realizedGainLoss: realized } : {}),
+      })
+    await tx(one.id, open.id, "SELL", "120", "20")
+    await tx(one.id, closed.id, "SELL", "90", "-10")
+    await tx(one.id, open.id, "DIVIDEND", "5")
+    await tx(two.id, shared.id, "DIVIDEND", "7")
+
+    const execSpy = vi.spyOn(h.db, "execute")
+    const list = (await (await a.request("/api/portfolios", { headers: h.headers })).json()) as Array<{
+      id: string; metrics: { positionCount: number; openPositions: number; closedPositions: number; realizedGainLoss: number; income: number }
+    }>
+    const grouped = execSpy.mock.calls.length
+    execSpy.mockRestore()
+    const by = Object.fromEntries(list.map((p) => [p.id, p.metrics]))
+
+    for (const id of [one.id, two.id, empty.id, virtual.id]) {
+      const [c] = await h.db.select({ total: sql<number>`count(*)::int`, open: sql<number>`count(*) filter (where ${positions.isOpen})::int` }).from(positions).where(positionInPortfolio(id))
+      const [t] = await h.db
+        .select({
+          realized: sql<string>`coalesce(sum(${portfolioTransactions.realizedGainLoss}) filter (where ${portfolioTransactions.type} = 'SELL'), 0)`,
+          income: sql<string>`coalesce(sum(${portfolioTransactions.totalAmount}) filter (where ${portfolioTransactions.type} = 'DIVIDEND'), 0)`,
+        })
+        .from(portfolioTransactions)
+        .where(transactionInPortfolio(id))
+      expect(by[id].positionCount).toBe(c.total)
+      expect(by[id].openPositions).toBe(c.open)
+      expect(by[id].closedPositions).toBe(c.total - c.open)
+      expect(by[id].realizedGainLoss).toBe(Number(t.realized))
+      expect(by[id].income).toBe(Number(t.income))
+    }
+    expect(by[one.id]).toMatchObject({ positionCount: 3, openPositions: 2, realizedGainLoss: 10, income: 5 })
+    expect(by[two.id]).toMatchObject({ positionCount: 1, income: 7 })
+    expect(by[empty.id]).toMatchObject({ positionCount: 0, realizedGainLoss: 0, income: 0 })
+    expect(by[virtual.id]).toMatchObject({ positionCount: 2, realizedGainLoss: 20, income: 12 })
+
+    // two grouped queries (positions, transactions), however many portfolios there are
+    expect(grouped).toBe(2)
+    for (let i = 0; i < 4; i++) await mk({ name: `Extra ${i}` })
+    const execSpy2 = vi.spyOn(h.db, "execute")
+    await a.request("/api/portfolios", { headers: h.headers })
+    expect(execSpy2.mock.calls.length).toBe(grouped)
+    execSpy2.mockRestore()
   })
 
   it("PATCH /api/portfolios/:id — virtual portfolio cannot enable the cash leg", async () => {
