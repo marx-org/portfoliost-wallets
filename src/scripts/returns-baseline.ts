@@ -2,12 +2,12 @@
 // can move, through the public API, so any step of the return-data Feature (#154)
 // can be proven to leave the rest unchanged.
 //
-//   BASELINE_TOKEN=<jwt> node dist/scripts/returns-baseline.js <base-url> <out.json>
+//   BASELINE_TOKEN=<jwt> node dist/scripts/returns-baseline.js <base-url> > out.json
 //
 // The API is the read path every consumer uses, so the capture sees exactly what
-// the frontend sees. It needs no database access and writes nothing.
+// the frontend sees. It needs no database access and writes only to stdout (the
+// caller redirects it; the script never opens a file whose name came from argv).
 
-import { writeFileSync } from "node:fs"
 import type { Baseline, BaselinePortfolio } from "./returns-diff.js"
 
 type Fetch = (url: string, init: { headers: Record<string, string> }) => Promise<{ status: number; json(): Promise<unknown> }>
@@ -58,20 +58,20 @@ export async function captureBaseline(fetchFn: Fetch, baseUrl: string, token: st
 }
 
 async function main(): Promise<void> {
-  const [baseUrl, out] = process.argv.slice(2)
+  const [baseUrl] = process.argv.slice(2)
   const token = process.env.BASELINE_TOKEN
-  if (!baseUrl || !out || !token) {
-    console.error("usage: BASELINE_TOKEN=<jwt> returns-baseline <base-url> <out.json>")
+  if (!baseUrl || !token) {
+    console.error("usage: BASELINE_TOKEN=<jwt> returns-baseline <base-url> > out.json")
     process.exit(2)
   }
   const baseline = await captureBaseline(fetch as unknown as Fetch, baseUrl.replace(/\/$/, ""), token)
-  writeFileSync(out, JSON.stringify(baseline))
+  process.stdout.write(JSON.stringify(baseline))
   const failed = baseline.portfolios.flatMap((p) =>
     Object.entries(p.endpoints)
       .filter(([, v]) => v && typeof v === "object" && "error" in (v as object))
       .map(([k]) => `${p.name}/${k}`),
   )
-  console.log(`[returns-baseline] ${baseline.portfolios.length} portfolios -> ${out}`)
+  console.error(`[returns-baseline] ${baseline.portfolios.length} portfolios captured`)
   if (failed.length > 0) {
     console.error(`[returns-baseline] endpoints that failed: ${failed.join(", ")}`)
     process.exitCode = 1
