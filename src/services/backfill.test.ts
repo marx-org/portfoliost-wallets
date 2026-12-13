@@ -587,13 +587,14 @@ describe("§63.8 — backfill records held-but-unpriced symbols (no silent under
       .where(eq(portfolioBackfillMetadata.portfolioId, pf.id))
     expect(held?.heldGapSymbols).toEqual(["BBB"])
 
-    // And the stored value is the partial sum (AAA only) — the under-report the
-    // flag exists to surface.
+    // #164 — and the stored value is NO LONGER the partial sum: BBB has no series, so it
+    // is valued from its own trade (5 x 200 = 1 000) instead of 0, and the flag above
+    // is what says that part of the value is an estimate.
     const day2 = await db
       .select({ value: valueSnapshots.value })
       .from(valueSnapshots)
       .where(and(eq(valueSnapshots.portfolioId, pf.id), eq(valueSnapshots.snapshotDate, "2026-07-02")))
-    expect(Number(day2[0]?.value ?? 0)).toBeCloseTo(1100) // 10 × 110, BBB missing
+    expect(Number(day2[0]?.value ?? 0)).toBeCloseTo(2100) // 10 × 110 + BBB at its trade price
   })
 
   it("clears the gap once the missing symbol is priced", async () => {
@@ -1627,12 +1628,14 @@ describe("§78.5: unpricedValue attributes the step an unpriceable buy leaves be
     const batch = await computeSnapshotBatch(db, pf.id, "Bearer t", new Date("2026-07-04T00:00:00Z"))
 
     const at = (d: string) => batch.rows.find((r) => r.snapshotDate === d)
-    // The whole point: the bond is held and has no price, so `value` counts it
-    // as 0 — and `unpricedValue` says how much 0 stands for.
+    // The bond is held and has no price: `value` carries it at its own trade price
+    // (#164, a single trade = the cost) instead of 0, and `unpricedValue` still says
+    // how much of the value is an estimate.
     expect(Number(at("2026-07-02")!.unpricedValue)).toBeCloseTo(2653.3, 2)
     expect(batch.gapSymbols).toContain("BOND")
-    // A priceable position contributes nothing to the withheld figure.
-    expect(Number(at("2026-07-02")!.value)).toBeCloseTo(1000, 2)
+    // A priceable position contributes nothing to the estimated figure: value is the
+    // share (1 000) plus the bond at cost (2 653,30).
+    expect(Number(at("2026-07-02")!.value)).toBeCloseTo(3653.3, 2)
   })
 
   it("unpricedValue is 0 — not the cost — on a day before the purchase", async () => {
