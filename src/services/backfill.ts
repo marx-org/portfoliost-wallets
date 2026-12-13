@@ -1487,7 +1487,13 @@ export async function computeSnapshotBatch(
         `[recalc-debug] pf=${portfolioId} day=${day} SNAPSHOT instruments=${(totalValue - cashDay).toFixed(2)} cash=${cashDay.toFixed(2)} total=${totalValue.toFixed(2)} invested=${totalInvested.toFixed(2)} base=${base} symbols=${symbols.length} gapSymbols=[${gapSymbols.join(",")}]`,
       )
     }
-    if (totalValue !== 0) {
+    // #151 — a day on which the portfolio is emptied (value 0) but money moved is a
+    // real data point: the sale flow belongs to it. Dropping the row dropped the flow
+    // with it, so the next row's return divided by a value that still counted the
+    // sold position (V: Spółki wzrostowe read −70 % on 2022-03-16). Only after the
+    // series has started, so the empty days before the first trade stay out.
+    const dayFlow = (dailyFlows.get(day) ?? 0) + (transferMarketFlows.get(day) ?? 0)
+    if (totalValue !== 0 || (snapBatch.length > 0 && dayFlow !== 0)) {
       snapBatch.push({
         portfolioId,
         snapshotDate: day,

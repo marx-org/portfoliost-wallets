@@ -159,4 +159,38 @@ describe("virtual portfolio flows from member trades (#151)", () => {
     const series = p.timeSeries as Array<{ cumulativeTwr?: number }>
     expect(series.every((r) => r.cumulativeTwr !== undefined)).toBe(true)
   })
+
+  it("keeps the day a position is sold out, so its flow is not lost (-70 % artefact)", async () => {
+    const h = await makeHarness("virt-empty-day")
+    const { db, user } = h
+    const [source] = await db.insert(portfolios).values({ userId: user.id, name: "Source", baseCurrency: "USD" }).returning()
+    const [label] = await db.insert(labels).values({ userId: user.id, name: "L", color: "#000000" }).returning()
+    const [virtual] = await db
+      .insert(portfolios)
+      .values({ userId: user.id, name: "V", baseCurrency: "USD", isVirtual: true, labelId: label.id })
+      .returning()
+    const position = await insertPosition(db, {
+      userId: user.id, portfolioId: source.id, symbol: "AAA", quantity: "10", averageCostBasis: "100", instrumentCurrency: "USD", isOpen: true,
+    })
+    await db.insert(positionLabels).values({ positionId: position.id, labelId: label.id })
+    const trade = (type: "BUY" | "SELL", date: string, quantity: number, price: number) =>
+      db.insert(portfolioTransactions).values({
+        userId: user.id, portfolioId: source.id, positionId: position.id, type, instrumentSymbol: "AAA",
+        quantity: String(quantity), price: String(price), currency: "USD", instrumentCurrency: "USD",
+        totalAmount: String(quantity * price), convertedTotalAmount: String(quantity * price),
+        executedAt: new Date(`${date}T12:00:00Z`),
+      })
+    await trade("BUY", "2026-07-01", 10, 100)
+    await trade("SELL", "2026-07-03", 10, 110) // emptied: value 0, proceeds 1100
+    await trade("BUY", "2026-07-05", 4, 100)
+    stubBars({ AAA: { dates: ["2026-07-01", "2026-07-02", "2026-07-03", "2026-07-04", "2026-07-05", "2026-07-06"], closes: [100, 105, 110, 110, 100, 100] } })
+    const batch = await computeSnapshotBatch(db, virtual.id, "Bearer t", new Date("2026-07-07T00:00:00Z"))
+    const byDay = Object.fromEntries(batch.rows.map((r) => [r.snapshotDate, r]))
+    expect(Number(byDay["2026-07-03"].value)).toBe(0)
+    expect(Number(byDay["2026-07-03"].netFlow)).toBe(-1100)
+    expect(byDay["2026-07-04"]).toBeUndefined() // nothing held, nothing moved: still no row
+    const twr = buildTwr(batch.rows.map((r) => Number(r.value)), batch.rows.map((r) => Number(r.netFlow)))
+    for (const v of twr) expect(v).toBeGreaterThan(90)
+    expect(twr.at(-1)).toBeGreaterThan(100)
+  })
 })
