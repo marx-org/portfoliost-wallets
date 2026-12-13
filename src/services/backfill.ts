@@ -32,6 +32,7 @@ import {
   resolvedFxRate,
 } from "./instruments-fx.js"
 import { cashBalanceSeries, dailyExternalFlows } from "./cashLedger.js"
+import { virtualTradeFlows } from "./virtualFlows.js"
 import { LOT_QUANTITY_TYPES, isTransferType, quantitySign } from "../transaction-types.js"
 import { dailyTransferBasis, marketValuedTransferFlows } from "./transferFlows.js"
 // §63.2 — `composePortfolioValue` only. `splitPortfolioValue` is deliberately NOT
@@ -1255,7 +1256,17 @@ export async function computeSnapshotBatch(
   // the position value below via the per-day base-currency balance series.
   // §63.10 — strict: a 1:1 FX degrade across a whole valuation misvalues every
   // non-base row silently, so an unusable FX source aborts the pass instead.
-  const dailyFlows = await dailyExternalFlows(db, authToken, portfolioId, from, to, base, { strict: true })
+  //
+  // #151 — a VIRTUAL portfolio holds no cash, so the ledger has no flows for it. Its
+  // flows come from the member trades: `net_flow` = BUY − SELL − DIVIDEND (the return
+  // engine's flow, dividends being dated distributions) and `invested` = BUY − SELL.
+  // Dividends are a flow of the engine but not of the capital basis, hence two maps.
+  const virtualFlows = pfRow.isVirtual
+    ? await virtualTradeFlows(db, authToken, portfolioId, "0000-01-01", to, base, { strict: true })
+    : null
+  const dailyFlows = virtualFlows
+    ? virtualFlows.netFlow
+    : await dailyExternalFlows(db, authToken, portfolioId, from, to, base, { strict: true })
   const cashSeries = await cashBalanceSeries(db, authToken, portfolioId, from, to, base, { strict: true })
   throwIfAborted(signal)
 
@@ -1297,7 +1308,9 @@ export async function computeSnapshotBatch(
   const windowStartDate = new Date(`${from}T00:00:00.000Z`)
   const dayBeforeWindow = toDateStr(new Date(windowStartDate.getTime() - 86_400_000))
   let cumulativeFlow = 0
-  if (dayBeforeWindow) {
+  if (virtualFlows) {
+    for (const [day, v] of virtualFlows.invested) if (day < from) cumulativeFlow += v
+  } else if (dayBeforeWindow) {
     const preWindowFlows = await dailyExternalFlows(
       db, authToken, portfolioId, "0000-01-01", dayBeforeWindow, base, { strict: true },
     )
@@ -1329,7 +1342,7 @@ export async function computeSnapshotBatch(
 
   const cumulativeFlows = new Map<string, number>()
   for (const day of days) {
-    cumulativeFlow += dailyFlows.get(day) ?? 0
+    cumulativeFlow += (virtualFlows ? virtualFlows.invested : dailyFlows).get(day) ?? 0
     cumulativeTransferBasis += transferBasisFlows.get(day) ?? 0
     cumulativeFlows.set(day, cumulativeFlow + cumulativeTransferBasis)
   }
@@ -1474,7 +1487,13 @@ export async function computeSnapshotBatch(
         `[recalc-debug] pf=${portfolioId} day=${day} SNAPSHOT instruments=${(totalValue - cashDay).toFixed(2)} cash=${cashDay.toFixed(2)} total=${totalValue.toFixed(2)} invested=${totalInvested.toFixed(2)} base=${base} symbols=${symbols.length} gapSymbols=[${gapSymbols.join(",")}]`,
       )
     }
-    if (totalValue !== 0) {
+    // #151 — a day on which the portfolio is emptied (value 0) but money moved is a
+    // real data point: the sale flow belongs to it. Dropping the row dropped the flow
+    // with it, so the next row's return divided by a value that still counted the
+    // sold position (V: Spółki wzrostowe read −70 % on 2022-03-16). Only after the
+    // series has started, so the empty days before the first trade stay out.
+    const dayFlow = (dailyFlows.get(day) ?? 0) + (transferMarketFlows.get(day) ?? 0)
+    if (totalValue !== 0 || (snapBatch.length > 0 && dayFlow !== 0)) {
       snapBatch.push({
         portfolioId,
         snapshotDate: day,
