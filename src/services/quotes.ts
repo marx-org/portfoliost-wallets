@@ -19,6 +19,7 @@ import { positionInPortfolio } from "../db/position-membership.js"
 import { fxTo, instrumentsAuthHeaders } from "./instruments-fx.js"
 import { cashBalances, dailyExternalFlows } from "./cashLedger.js"
 import { capitalBasisInvested } from "./transferFlows.js"
+import { virtualCapitalBasis, virtualTradeFlows } from "./virtualFlows.js"
 import { recomputeReturnColumns } from "./returnColumns.js"
 import { enqueueBackfill } from "./backfill-runner.js"
 import { splitPortfolioValue } from "./valuation.js"
@@ -521,7 +522,7 @@ export async function snapshotPortfolioValue(
   now = new Date(),
 ): Promise<SnapshotValue> {
   const [portfolio] = await db
-    .select({ baseCurrency: portfolios.baseCurrency })
+    .select({ baseCurrency: portfolios.baseCurrency, isVirtual: portfolios.isVirtual })
     .from(portfolios)
     .where(eq(portfolios.id, portfolioId))
     .limit(1)
@@ -566,7 +567,11 @@ export async function snapshotPortfolioValue(
   const snapshotDate = now.toISOString().slice(0, 10)
   // §62.4 — value includes the current cash total (base currency); netFlow is
   // EXTERNAL flows only (a same-day deposit/withdrawal shows up here).
-  totalInvested = await capitalBasisInvested(db, authToken, portfolioId, base)
+  // #151 — a virtual portfolio's basis and flow come from its member trades, the same
+  // source `computeSnapshotBatch` uses, so the two paths cannot disagree.
+  totalInvested = portfolio.isVirtual
+    ? await virtualCapitalBasis(db, authToken, portfolioId, base)
+    : await capitalBasisInvested(db, authToken, portfolioId, base)
   if (debug) {
     console.log(
       `[recalc-debug-quote] pf=${portfolioId} CASH=${totalCash.toFixed(2)} INSTRUMENTS=${instrumentsValue.toFixed(2)} value=${splitTotal.toFixed(2)} invested=${totalInvested.toFixed(2)} base=${base}`,
@@ -575,7 +580,9 @@ export async function snapshotPortfolioValue(
   // totalValue is instruments + cash by construction (§68) — not a second
   // hand-written addition, which is how the two paths drifted apart.
   totalValue = splitTotal
-  const todayFlows = await dailyExternalFlows(db, authToken, portfolioId, snapshotDate, snapshotDate, base)
+  const todayFlows = portfolio.isVirtual
+    ? (await virtualTradeFlows(db, authToken, portfolioId, snapshotDate, snapshotDate, base)).netFlow
+    : await dailyExternalFlows(db, authToken, portfolioId, snapshotDate, snapshotDate, base)
 
   // §76.4 — this function no longer WRITES value_snapshots. It used to upsert
   // today's row here, which made it the second writer of

@@ -32,6 +32,7 @@ import {
 import { buildDailyReturns, buildMonthlyReturns, moneyWeightedRate } from "../services/returnColumns.js"
 import { firstCapitalIndex, indexPoints, reanchor } from "../returns/anchor.js"
 import { loadIncome, sumIncome } from "../services/income.js"
+import { sumWindow, virtualTradeFlows } from "../services/virtualFlows.js"
 import { realizedGains, unrealizedGains } from "../services/gains.js"
 import { resolveRates, fxTo } from "../services/instruments-fx.js"
 import { sumSnapshotsByDateForwardFilled, buildMergedPerformance } from "../services/mergedAnalytics.js"
@@ -1895,8 +1896,29 @@ async function resolveAggregateBase(
     const { gapSymbols, heldGapSymbols, fxCoverageHoles } = await getGapSymbols(database, id)
 
     // §286 — income (dividends + interest) over the window, in the portfolio base.
-    const incomeRows = await loadIncome(database, identity.id, [id], firstRow?.snapshotDate, lastRow?.snapshotDate)
-    const income = sumIncome(incomeRows, () => pf.baseCurrency, () => 1, pf.baseCurrency)
+    // #151 — a virtual portfolio owns no transactions: its income is the dividends of
+    // its member positions, converted from each owner's base at the pay date.
+    const income = pf.isVirtual
+      ? Math.round(
+          sumWindow(
+            (
+              await virtualTradeFlows(
+                database,
+                c.req.header("Authorization") ?? null,
+                id,
+                firstRow?.snapshotDate ?? "0000-01-01",
+                lastRow?.snapshotDate ?? "9999-12-31",
+                pf.baseCurrency,
+              )
+            ).income,
+          ) * 100,
+        ) / 100
+      : sumIncome(
+          await loadIncome(database, identity.id, [id], firstRow?.snapshotDate, lastRow?.snapshotDate),
+          () => pf.baseCurrency,
+          () => 1,
+          pf.baseCurrency,
+        )
     // §286 — realized/unrealized P/L are point-in-time (not windowed).
     const [realized, unrealized] = await Promise.all([
       realizedGains(database, identity.id, [id]),
