@@ -95,7 +95,7 @@ export async function recomputeReturnColumns(db: DB, portfolioId: string): Promi
           .set({
             cumulativeSimple: String(simple[idx]),
             cumulativeTwr: String(twr[idx]),
-            cumulativeMwr: String(mwr[idx]),
+            cumulativeMwr: mwr === null ? null : String(mwr[idx]),
           })
           .where(
             and(

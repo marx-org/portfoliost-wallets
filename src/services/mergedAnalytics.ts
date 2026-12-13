@@ -388,7 +388,7 @@ export function buildMergedPerformance(series: MergedPoint[], income = 0, realiz
   const hasReturn = returns.length >= 2
   const twrIndex = buildTwr(values, flows)
   const twrLast = twrIndex[twrIndex.length - 1]
-  const mwrIndex = hasReturn ? buildMwr(values, flows, dates) : []
+  const mwrIndex = hasReturn ? buildMwr(values, flows, dates) : null
   const simpleIndex = buildSimple(values)
 
   const annualizedWithheld = annualizedReturnWithheldReason(twrIndex, dates)
@@ -433,8 +433,11 @@ export function buildMergedPerformance(series: MergedPoint[], income = 0, realiz
     // sign change. The aggregate keeps that contract rather than inventing a
     // reason the per-portfolio route does not send — a value with a null reason
     // is not proof of an XIRR, and both routes now say it the same way.
-    moneyWeightedReturn: hasReturn ? Math.round((mwrIndex[mwrIndex.length - 1] - 100) * 100) / 100 : null,
-    simpleReturnPercent: hasReturn
+    // #153 — `buildMwr` returns null when XIRR cannot be solved; the aggregate then
+    // withholds the figure instead of reporting a cash-flow-naive index.
+    moneyWeightedReturn:
+      mwrIndex && mwrIndex.length > 0 ? Math.round((mwrIndex[mwrIndex.length - 1] - 100) * 100) / 100 : null,
+    simpleReturnPercent: hasReturn && capitalBasis > 0
       ? Math.round((simpleIndex[simpleIndex.length - 1] - 100) * 100) / 100
       : undefined,
     annualizedReturn:

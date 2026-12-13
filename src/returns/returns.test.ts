@@ -181,22 +181,27 @@ describe("buildMwr — de-annualised index", () => {
     const dates = ["2024-01-01", "2024-04-01", "2024-07-01", "2024-10-01", "2025-01-01"]
     const values = [100, 105, 205, 210, 215]
     const flows = [0, 0, 100, 0, 0]
-    const mwr = buildMwr(values, flows, dates)
+    const mwr = buildMwr(values, flows, dates)!
     expect(mwr[0]).toBe(100)
     expect(mwr[4]).toBeCloseTo(110.06, 0)
     expect(mwr[2]).toBeCloseTo(104.88, 0)
   })
 
-  it("absurd near-zero-capital history stays finite and falls back to simple", () => {
+  it("absurd near-zero-capital history is withheld, not replaced by the simple index", () => {
     const dates = ["2024-01-01", "2024-04-01", "2024-07-01", "2025-01-01"]
     const values = [1, 1, 1, 20_000_001]
     const flows = [0, 0, 10_000, 0]
-    const mwr = buildMwr(values, flows, dates)
-    for (const v of mwr) {
-      expect(Number.isFinite(v)).toBe(true)
-      expect(Math.abs(v)).toBeLessThan(1e12)
-    }
-    expect(mwr).toEqual(buildSimple(values))
+    expect(buildMwr(values, flows, dates)).toBeNull()
+  })
+
+  it("XTB-shaped history (all money moves in 24 days, then flat for years) is withheld, not read as −98 %", () => {
+    // 895 in, 1 748 deposited, 2 945 withdrawn, 12 left: XIRR does not converge and
+    // V_last / V_0 would read −98.6 %.
+    const dates = ["2022-02-11", "2022-02-24", "2022-03-03", "2022-03-08", "2026-12-13"]
+    const values = [895.3, 1346.6, 2211.5, 41.3, 12.5]
+    const flows = [0, 451.3, 865.9, -2911.7, 0]
+    expect(buildMwr(values, flows, dates)).toBeNull()
+    expect(buildSimple(values)[4]).toBeLessThan(2) // the number that used to be shown
   })
 })
 

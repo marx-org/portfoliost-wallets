@@ -1,6 +1,6 @@
 /** returnColumns.test.ts (§53.1) — MWR/XIRR divergence guard */
 import { describe, expect, it } from "vitest"
-import { buildMwr, buildSimple } from "./returnColumns.js"
+import { buildMwr } from "./returnColumns.js"
 
 describe("buildMwr XIRR guard (§53.1)", () => {
   it("Crypto-shaped history (tiny capital + one deposit that moons) stays finite and within the column bound", () => {
@@ -13,14 +13,9 @@ describe("buildMwr XIRR guard (§53.1)", () => {
     const values = [1, 1, 1, 20_000_001]
     const flows = [0, 0, 10_000, 0]
 
-    const mwr = buildMwr(values, flows, dates)
-    expect(mwr).toHaveLength(4)
-    for (const v of mwr) {
-      expect(Number.isFinite(v)).toBe(true)
-      expect(Math.abs(v)).toBeLessThan(1e12)
-    }
-    // The guarded solver must fall back to the simple index (no garbage curve).
-    expect(mwr).toEqual(buildSimple(values))
+    // The guarded solver withholds the index (#153): no garbage curve and no
+    // cash-flow-naive simple index in its place.
+    expect(buildMwr(values, flows, dates)).toBeNull()
   })
 
   it("healthy mixed-flow history still yields a real MWR (no fallback regression)", () => {
@@ -28,7 +23,7 @@ describe("buildMwr XIRR guard (§53.1)", () => {
     const values = [100, 105, 205, 210, 215]
     const flows = [0, 0, 100, 0, 0]
 
-    const mwr = buildMwr(values, flows, dates)
+    const mwr = buildMwr(values, flows, dates)!
     // XIRR ≈ 10%/yr on this shape → end index ≈ 110 (the buildSimple fallback
     // would give 215, so this pins the real MWR path).
     expect(mwr[0]).toBe(100)
