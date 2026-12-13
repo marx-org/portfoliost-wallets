@@ -7,6 +7,8 @@ import {
   portfolios,
   positionLabels,
   positions,
+  portfolioTransactions,
+  valueSnapshots,
 } from "../../db/schema.js"
 import type { DB } from "../../db/index.js"
 import { getScopedPerformance, quarterlyReturns } from "./performance.js"
@@ -119,6 +121,92 @@ describe("getScopedPerformance", () => {
   it("returns nothing for an empty scope", async () => {
     const out = await getScopedPerformance(db, [])
     expect(out.points).toEqual([])
+  })
+})
+
+describe("getScopedPerformance — returns use the analytics definition (#156)", () => {
+  const snap = (portfolioId: string, date: string, value: string, invested: string, netFlow: string) =>
+    db.insert(valueSnapshots).values({ portfolioId, snapshotDate: date, value, invested, netFlow })
+
+  it("whole accounts read value (cash included) and net_flow from the snapshots, not positions-only facts", async () => {
+    const pf = await addPortfolio("A")
+    const pos = await addPosition(pf, "AAPL")
+    // Day 1: 1 000 deposited and still in cash, so the position facts say 0.
+    await addFact(pf, pos, "2026-01-01", "0", "0")
+    await addFact(pf, pos, "2026-01-02", "900", "900")
+    await addEvent(pf, "2026-01-01", "contribution", "1000")
+    await snap(pf, "2026-01-01", "1000", "1000", "1000")
+    await snap(pf, "2026-01-02", "1000", "1000", "0")
+
+    const out = await getScopedPerformance(db, [pub(pf)])
+    expect(out.points.map((p) => [p.date, p.value, p.invested, p.netFlow])).toEqual([
+      ["2026-01-01", 1000, 1000, 1000],
+      ["2026-01-02", 1000, 1000, 0],
+    ])
+    // Moving cash into a position is not a return: the old positions-only series read +∞ here.
+    const q = quarterlyReturns(out.points, new Date("2026-06-01"))
+    expect(q[0].twr).toBe(0)
+  })
+
+  it("an in-kind transfer is neutralised by net_flow instead of reading as a gain", async () => {
+    const pf = await addPortfolio("A")
+    const pos = await addPosition(pf, "AAPL")
+    await addFact(pf, pos, "2026-01-01", "100", "100")
+    await addFact(pf, pos, "2026-01-02", "100", "100")
+    await addFact(pf, pos, "2026-01-03", "600", "600")
+    await snap(pf, "2026-01-01", "100", "100", "100")
+    await snap(pf, "2026-01-02", "100", "100", "0")
+    await snap(pf, "2026-01-03", "600", "600", "500") // 500 of shares arrive in kind
+    const out = await getScopedPerformance(db, [pub(pf)])
+    const q = quarterlyReturns(out.points, new Date("2026-06-01"))
+    expect(q[0].twr).toBe(0)
+  })
+
+  it("a label scope uses the labelled positions and BUY - SELL - DIVIDEND as flows", async () => {
+    const pf = await addPortfolio("A")
+    const pos = await addPosition(pf, "AAPL")
+    const [label] = await db.insert(labels).values({ userId: "user-1", name: "L", color: "#112233" }).returning({ id: labels.id })
+    await db.insert(positionLabels).values({ positionId: pos, labelId: label.id })
+    const tx = async (type: string, date: string, total: string, fee: string | null) => {
+      const [row] = await db
+        .insert(portfolioTransactions)
+        .values({
+          userId: "user-1",
+          portfolioId: pf,
+          positionId: pos,
+          type,
+          instrumentSymbol: "AAPL",
+          quantity: "1",
+          price: total,
+          currency: "USD",
+          totalAmount: total,
+          convertedFees: fee,
+          executedAt: new Date(`${date}T12:00:00Z`),
+        })
+        .returning({ id: portfolioTransactions.id })
+      return row.id
+    }
+    const ev = async (id: string, date: string, kind: string, amount: string) =>
+      db.insert(chartEventFacts).values({
+        generation: 1, portfolioId: pf, positionId: pos, eventDate: date, receiptKind: kind,
+        amountBase: amount, amountOriginal: amount, originalCurrency: "USD", sourceTransactionId: id,
+      })
+    await addFact(pf, pos, "2026-01-01", "100", "100")
+    await addFact(pf, pos, "2026-01-02", "110", "100")
+    await addFact(pf, pos, "2026-01-03", "170", "150")
+    await addFact(pf, pos, "2026-01-04", "120", "100")
+    await ev(await tx("BUY", "2026-01-01", "100", "2"), "2026-01-01", "trade", "100")
+    await ev(await tx("DIVIDEND", "2026-01-02", "5", null), "2026-01-02", "dividend", "5")
+    await ev(await tx("BUY", "2026-01-03", "50", null), "2026-01-03", "trade", "50")
+    await ev(await tx("SELL", "2026-01-04", "60", "1"), "2026-01-04", "trade", "60")
+
+    const out = await getScopedPerformance(db, [pub(pf)], { labelIds: [label.id] })
+    expect(out.points.map((p) => [p.date, p.invested, p.netFlow])).toEqual([
+      ["2026-01-01", 102, 0],
+      ["2026-01-02", 102, -5],
+      ["2026-01-03", 152, 50],
+      ["2026-01-04", 93, -59],
+    ])
   })
 })
 
