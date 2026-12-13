@@ -193,4 +193,39 @@ describe("virtual portfolio flows from member trades (#151)", () => {
     for (const v of twr) expect(v).toBeGreaterThan(90)
     expect(twr.at(-1)).toBeGreaterThan(100)
   })
+
+  it("a symbol with no price series is valued from its own trade prices, not 0 (#164)", async () => {
+    const h = await makeHarness("virt-unpriced")
+    const { db, user } = h
+    const [source] = await db.insert(portfolios).values({ userId: user.id, name: "Source", baseCurrency: "USD" }).returning()
+    const [label] = await db.insert(labels).values({ userId: user.id, name: "Bonds", color: "#000000" }).returning()
+    const [virtual] = await db
+      .insert(portfolios)
+      .values({ userId: user.id, name: "V", baseCurrency: "USD", isVirtual: true, labelId: label.id })
+      .returning()
+    const position = await insertPosition(db, {
+      userId: user.id, portfolioId: source.id, symbol: "BOND", quantity: "10", averageCostBasis: "100", instrumentCurrency: "USD", isOpen: false,
+    })
+    await db.insert(positionLabels).values({ positionId: position.id, labelId: label.id })
+    const trade = (type: "BUY" | "SELL", date: string, price: number) =>
+      db.insert(portfolioTransactions).values({
+        userId: user.id, portfolioId: source.id, positionId: position.id, type, instrumentSymbol: "BOND",
+        quantity: "10", price: String(price), currency: "USD", instrumentCurrency: "USD",
+        totalAmount: String(10 * price), convertedTotalAmount: String(10 * price),
+        executedAt: new Date(`${date}T12:00:00Z`),
+      })
+    await trade("BUY", "2026-07-01", 100)
+    await trade("SELL", "2026-07-05", 108)
+    stubBars({}) // BOND has no series: instruments answers 404
+    const batch = await computeSnapshotBatch(db, virtual.id, "Bearer t", new Date("2026-07-07T00:00:00Z"))
+    const row = Object.fromEntries(batch.rows.map((r) => [r.snapshotDate, r]))
+    expect(Number(row["2026-07-01"].value)).toBe(1000)
+    expect(Number(row["2026-07-03"].value)).toBeCloseTo(1040, 6) // 100 -> 108 over four days
+    expect(Number(row["2026-07-04"].value)).toBeCloseTo(1060, 6)
+    // still reported as unpriced, at cost, so the gap banner is not hidden
+    expect(Number(row["2026-07-03"].unpricedValue)).toBe(1000)
+    expect(batch.gapSymbols).toContain("BOND")
+    const twr = buildTwr(batch.rows.map((r) => Number(r.value)), batch.rows.map((r) => Number(r.netFlow)))
+    for (const v of twr) expect(v).toBeGreaterThan(99)
+  })
 })

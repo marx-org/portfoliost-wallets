@@ -33,6 +33,7 @@ import {
 } from "./instruments-fx.js"
 import { cashBalanceSeries, dailyExternalFlows } from "./cashLedger.js"
 import { virtualTradeFlows } from "./virtualFlows.js"
+import { estimatePrice, normaliseAnchors, type PriceAnchor } from "./priceEstimate.js"
 import { LOT_QUANTITY_TYPES, isTransferType, quantitySign } from "../transaction-types.js"
 import { dailyTransferBasis, marketValuedTransferFlows } from "./transferFlows.js"
 // §63.2 — `composePortfolioValue` only. `splitPortfolioValue` is deliberately NOT
@@ -1169,6 +1170,23 @@ export async function computeSnapshotBatch(
     symbolEvents.set(tx.symbol, arr)
   }
 
+  // #164 — price anchors for symbols that turn out to have no price series at all: the
+  // portfolio's own BUY/SELL prices in base currency (price x the row's exchange rate,
+  // the same arithmetic as `costDelta`). Used below only where there is no series.
+  const anchorRows = new Map<string, PriceAnchor[]>()
+  for (const tx of txRows) {
+    if (!tx.symbol || (tx.type !== "BUY" && tx.type !== "SELL")) continue
+    if (tx.externalId && optionLegIds.has(tx.externalId.replace(/#e$/, ""))) continue
+    const date = toDateStr(tx.executedAt)
+    if (!date) continue
+    const rate = Number(tx.exchangeRate ?? 1) || 1
+    const arr = anchorRows.get(tx.symbol) ?? []
+    arr.push({ date, price: Number(tx.price ?? 0) * rate, quantity: Number(tx.quantity) })
+    anchorRows.set(tx.symbol, arr)
+  }
+  const priceAnchors = new Map<string, PriceAnchor[]>()
+  for (const [sym, rows] of anchorRows) priceAnchors.set(sym, normaliseAnchors(rows))
+
   // 4. Per-symbol conversion target (base already resolved in step 1).
   //    known non-base instrument currencies are converted server-side
   //    (?currency=<base>); unknown or already-base currencies stay native.
@@ -1445,12 +1463,17 @@ export async function computeSnapshotBatch(
       // Not held on this day ⇒ contributes nothing AND is not unpriced: the
       // position does not exist yet, so there is no missing price to report.
       if (qty <= 0) continue
-      const price = priceMaps.get(sym)?.get(day)
+      let price = priceMaps.get(sym)?.get(day)
+      // #164 — a symbol with NO series at all (a permanent 404) is valued from its own
+      // trade prices instead of 0, so buying it does not read as a loss. Still counted
+      // below as unpriced cost, so `unpriced_value` and the gap banner keep reporting it.
+      const estimated = price == null && !priceMaps.has(sym)
+      if (estimated) price = estimatePrice(priceAnchors.get(sym) ?? [], day)
       // Held but unpriced ⇒ null, which `composePortfolioValue` counts. This
       // used to be a bare `continue`, which is the same number but had no way to
       // say so.
       contributions.push(price == null ? null : qty * price)
-      if (price == null) {
+      if (price == null || estimated) {
         unpricedCost += costMaps.get(sym)?.get(day) ?? 0
       } else {
         // Priced, but possibly from a carried value. Only the series that was
