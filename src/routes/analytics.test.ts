@@ -948,3 +948,42 @@ describe("GET analytics — performance realized/unrealized gains (§286)", () =
     expect(body.performance.realizedGains).toBe(75)
   })
 })
+
+describe("GET /:id/analytics — withheld MWR and simple return (#153)", () => {
+  async function seedWith(invested: string, mwr: string | null, tag: string) {
+    const { db, user, headers } = await makeHarness(`mwr153-${tag}`)
+    const pf = await seedPortfolio(db, user.id)
+    const dates = calendarDays("2025-01-01", "2025-03-31")
+    for (let i = 0; i < dates.length; i++) {
+      await db.insert(valueSnapshots).values({
+        portfolioId: pf.id,
+        snapshotDate: dates[i],
+        value: i === 0 ? "895" : "12",
+        invested,
+        netFlow: "0",
+        cumulativeTwr: String(100 + i / 10),
+        cumulativeMwr: mwr === null ? null : mwr,
+        cumulativeSimple: i === 0 ? "100" : "1.34",
+      })
+    }
+    const res = await app(db).request(`/api/portfolios/${pf.id}/analytics?timeframe=ALL`, { headers })
+    expect(res.status).toBe(200)
+    return (await res.json()).performance as { moneyWeightedReturn: number | null; simpleReturnPercent?: number }
+  }
+
+  it("reports a null MWR, not the simple index, when the stored MWR column is null", async () => {
+    const p = await seedWith("500", null, "null-mwr")
+    expect(p.moneyWeightedReturn).toBeNull()
+  })
+
+  it("omits simpleReturnPercent when more was taken out than put in (capitalBasis ≤ 0)", async () => {
+    const p = await seedWith("-233", null, "neg-basis")
+    expect(p.simpleReturnPercent).toBeUndefined()
+  })
+
+  it("keeps simpleReturnPercent for a portfolio with positive capital", async () => {
+    const p = await seedWith("500", "110", "pos-basis")
+    expect(p.simpleReturnPercent).toBeCloseTo(-98.66, 1)
+    expect(p.moneyWeightedReturn).toBe(0)
+  })
+})

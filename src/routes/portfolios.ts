@@ -1934,9 +1934,13 @@ async function resolveAggregateBase(
           hasReturn && mwrIndex.length > 0 ? Math.round((mwrIndex[mwrIndex.length - 1] - 100) * 100) / 100 : null,
         // #146 — the contract declares `simpleReturnPercent` as a number, not a
         // nullable one, so an unmeasured return omits the key rather than sending
-        // null, exactly as `mergedAnalytics` does.
+        // null, exactly as `mergedAnalytics` does. #153 — also omitted when more was
+        // taken out than put in (`capitalBasis ≤ 0`): `V_t / V_0` then reads a full
+        // withdrawal as a loss (XTB −98.61 %).
         simpleReturnPercent:
-          hasReturn && simpleIndex.length > 0 ? Math.round((simpleIndex[simpleIndex.length - 1] - 100) * 100) / 100 : undefined,
+          hasReturn && capitalBasis > 0 && simpleIndex.length > 0
+            ? Math.round((simpleIndex[simpleIndex.length - 1] - 100) * 100) / 100
+            : undefined,
         // §82.1 — declared in the contract since D86 but never returned here, so
         // the SPA had nothing to render a TWR p.a. tile from.
         annualizedReturn: annualizedReturnPercent,

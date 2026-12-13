@@ -466,7 +466,10 @@ export async function buildBenchmarkSeries(
   // portfolio's own snapshots — apples-to-apples mirror semantics.
   const dates = points.map((p) => p.date)
   let columns: number[]
-  if (ctx.calcType === "moneyWeighted") columns = buildMwr(mirrorValues, flows, dates)
+  // The benchmark mirror keeps its raw-index fallback: a withheld mirror would
+  // leave the comparison line empty, and the mirror is not a figure the user reads
+  // as the portfolio's own return (#153 changes only the portfolio's MWR).
+  if (ctx.calcType === "moneyWeighted") columns = buildMwr(mirrorValues, flows, dates) ?? buildSimple(mirrorValues)
   else if (ctx.calcType === "simple") columns = buildSimple(mirrorValues)
   else columns = buildTwr(mirrorValues, flows)
 

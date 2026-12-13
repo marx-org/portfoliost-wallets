@@ -10,12 +10,11 @@
 
 import xirrLib from "xirr"
 import { daysBetween } from "./dates.js"
-import { buildSimple } from "./simple.js"
 
 // §53.1 — Newton on near-zero-capital / one-sided-flow histories "converges"
 // to absurd roots (|r| up to 1e10); such a rate is nonsense, and
 // Math.pow(1+r, t) then overflows the cumulative_mwr numeric column.
-// Rejecting it makes buildMwr take its buildSimple fallback.
+// Rejecting it makes buildMwr withhold the index (#153).
 const MAX_ABS_XIRR = 10
 
 function saneRate(r: number): boolean {
@@ -82,9 +81,16 @@ export function moneyWeightedRate(values: number[], flows: number[], dates: stri
 /**
  * Build the MWR index (starts at 100): `-V0` at the start, `-flow_i` for each
  * deposit, `+V_last` at the end, solved by `xirr` and de-annualised per point.
- * Falls back to `buildSimple` when no sane rate exists.
+ *
+ * #153 — returns `null` when no sane rate exists. It used to fall back to
+ * `buildSimple` (`V_t / V_0`), which ignores every cash flow: XTB, whose money all
+ * moves in 24 days, read −98.61 % on a life that returned +11.9 % on the money put
+ * in. A different, weaker definition under the same name is worse than no number,
+ * so the caller withholds. (A flow-weighted Dietz figure was considered and
+ * dropped: for XTB its base, `V_0 + Σ w_i·F_i`, is negative, so it would be
+ * withheld there too, and it would be a second MWR definition elsewhere.)
  */
-export function buildMwr(values: number[], flows: number[], dates: string[]): number[] {
+export function buildMwr(values: number[], flows: number[], dates: string[]): number[] | null {
   if (values.length === 0) return []
   const rate = moneyWeightedRate(values, flows, dates)
   const totalDays = daysBetween(dates[0], dates[dates.length - 1])
@@ -95,5 +101,5 @@ export function buildMwr(values: number[], flows: number[], dates: string[]): nu
       return Math.round(Math.pow(1 + rate, t / 365) * 10000) / 100
     })
   }
-  return buildSimple(values)
+  return null
 }
