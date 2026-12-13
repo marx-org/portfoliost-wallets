@@ -1,10 +1,18 @@
 import { and, eq, gte, inArray, lte, sql } from "drizzle-orm"
 import type { DB } from "../../db/index.js"
-import { chartEventFacts, chartPositionDaily, positionLabels, portfolios } from "../../db/schema.js"
+import {
+  chartEventFacts,
+  chartPositionDaily,
+  portfolioTransactions,
+  portfolios,
+  positionLabels,
+  valueSnapshots,
+} from "../../db/schema.js"
 import { getScopedDailySeries, publishedFactsCondition, type PublishedGeneration } from "./queries.js"
 import { resolvedFxRate } from "../instruments-fx.js"
 import { buildBenchmarkSeries } from "../backfill.js"
 import { buildTwr } from "../returnColumns.js"
+import { sumSnapshotsByDate } from "../mergedAnalytics.js"
 
 /**
  * Scoped performance series (feature #253, sub-issue #272).
@@ -28,6 +36,13 @@ export interface ScopedPerformancePoint {
   cumulativeIncome: number
   /** Cumulative option receipts. */
   cumulativeOptions: number
+  /**
+   * The flow the return must be neutral to on this day (#156). Whole accounts: the
+   * snapshots' `net_flow` (external cash + transfer neutralisation, plus an entry leg
+   * for an account that joins mid-series). Label scopes: BUY − SELL − DIVIDEND of the
+   * labelled positions. Absent on a legacy point, where the invested delta stands in.
+   */
+  netFlow?: number
 }
 
 export interface ScopedPerformance {
@@ -37,6 +52,61 @@ export interface ScopedPerformance {
 
 function round(n: number): number {
   return Math.round(n * 1e8) / 1e8
+}
+
+interface DatedAmount {
+  date: string
+  amount: number
+}
+
+/**
+ * For each point date, the sum of `events` dated on or before it that an earlier
+ * point has not already taken. An event on a day with no point rolls into the next one.
+ */
+function sweep(pointDates: string[], events: DatedAmount[]): number[] {
+  const sorted = [...events].sort((a, b) => a.date.localeCompare(b.date))
+  const out: number[] = []
+  let k = 0
+  let acc = 0
+  for (const d of pointDates) {
+    while (k < sorted.length && sorted[k].date <= d) acc += sorted[k++].amount
+    out.push(acc)
+  }
+  return out
+}
+
+/** A portfolio's day-by-day snapshots summed over the scoped accounts (value includes cash). */
+async function accountSnapshotSeries(
+  db: DB,
+  published: PublishedGeneration[],
+  from?: string | null,
+  to?: string | null,
+) {
+  const ids = published.map((p) => p.portfolioId)
+  const conds = [inArray(valueSnapshots.portfolioId, ids)]
+  if (from) conds.push(gte(valueSnapshots.snapshotDate, from))
+  if (to) conds.push(lte(valueSnapshots.snapshotDate, to))
+  const rows = await db
+    .select({
+      portfolioId: valueSnapshots.portfolioId,
+      baseCurrency: portfolios.baseCurrency,
+      snapshotDate: valueSnapshots.snapshotDate,
+      value: valueSnapshots.value,
+      invested: valueSnapshots.invested,
+      netFlow: valueSnapshots.netFlow,
+    })
+    .from(valueSnapshots)
+    .innerJoin(portfolios, eq(portfolios.id, valueSnapshots.portfolioId))
+    .where(and(...conds))
+  if (rows.length === 0) return []
+  // All scoped accounts share one base in practice (see ChartProjection.sourceCurrency);
+  // a row in another base is skipped, not summed raw.
+  const target = (rows[0].baseCurrency ?? "USD").toUpperCase()
+  return sumSnapshotsByDate(
+    rows.map((r) => ({ ...r, value: Number(r.value), invested: Number(r.invested), netFlow: Number(r.netFlow) })),
+    () => null,
+    target,
+  )
 }
 
 export async function getScopedPerformance(
@@ -64,59 +134,89 @@ export async function getScopedPerformance(
       date: chartEventFacts.eventDate,
       kind: chartEventFacts.receiptKind,
       amount: chartEventFacts.amountBase,
+      txType: portfolioTransactions.type,
+      txFee: portfolioTransactions.convertedFees,
     })
     .from(chartEventFacts)
+    .leftJoin(portfolioTransactions, eq(portfolioTransactions.id, chartEventFacts.sourceTransactionId))
     .where(and(...conds))
 
-  interface Totals {
-    income: number
-    options: number
-    invested: number
-  }
-  const byDate = new Map<string, Totals>()
+  const income: DatedAmount[] = []
+  const options: DatedAmount[] = []
+  const contributions: DatedAmount[] = [] // cash ledger, legacy fallback only
+  const capital: DatedAmount[] = [] // BUY − SELL of the scoped positions (label scopes)
+  const distributions: DatedAmount[] = [] // dividends of the scoped positions (label scopes)
   for (const r of rows) {
     const amount = Number(r.amount)
     if (!Number.isFinite(amount)) continue
-    const t = byDate.get(r.date) ?? { income: 0, options: 0, invested: 0 }
-    if (r.kind === "dividend" || r.kind === "interest") t.income += amount
-    else if (r.kind === "option") t.options += amount
-    else if (r.kind === "contribution") t.invested += Math.abs(amount)
-    else if (r.kind === "withdrawal") t.invested -= Math.abs(amount)
-    byDate.set(r.date, t)
+    if (r.kind === "dividend" || r.kind === "interest") {
+      income.push({ date: r.date, amount })
+      if (r.kind === "dividend") distributions.push({ date: r.date, amount })
+    } else if (r.kind === "option") options.push({ date: r.date, amount })
+    else if (r.kind === "contribution") contributions.push({ date: r.date, amount: Math.abs(amount) })
+    else if (r.kind === "withdrawal") contributions.push({ date: r.date, amount: -Math.abs(amount) })
+    else if (r.kind === "trade" && (r.txType === "BUY" || r.txType === "SELL")) {
+      const fee = Number(r.txFee ?? 0)
+      capital.push({ date: r.date, amount: r.txType === "BUY" ? amount + fee : -(amount - fee) })
+    }
   }
 
-  // Cumulative totals at every date that matters (daily facts + event dates), so
-  // an event on a non-fact day still shows up on the next chart point.
-  const dates = [...new Set([...daily.points.map((p) => p.date), ...byDate.keys()])].sort()
-  let income = 0
-  let options = 0
-  let invested = 0
-  const cumulative = new Map<string, Totals>()
-  for (const d of dates) {
-    const t = byDate.get(d)
-    if (t) {
-      income += t.income
-      options += t.options
-      invested += t.invested
+  // Whole accounts read the same snapshots as /analytics (value includes cash, flows are
+  // net_flow). Label scopes have no cash and no per-label external flow, so they use the
+  // labelled positions and their trades. No snapshots at all (an unbackfilled portfolio)
+  // falls back to the cash-ledger facts.
+  const snapshots = labelIds.length === 0 ? await accountSnapshotSeries(db, published, opts.from, opts.to) : []
+
+  if (snapshots.length > 0) {
+    const dates = snapshots.map((p) => p.date)
+    const dailyByDate = new Map(daily.points.map((p) => [p.date, p]))
+    let basis = 0
+    const cumIncome = sweep(dates, income)
+    const cumOptions = sweep(dates, options)
+    return {
+      generation: daily.generation,
+      points: snapshots.map((p, i) => {
+        basis = dailyByDate.get(p.date)?.remainingBasis ?? basis
+        return {
+          date: p.date,
+          value: p.value,
+          capitalBasis: basis,
+          invested: round(p.invested),
+          cumulativeIncome: round(cumIncome[i]),
+          cumulativeOptions: round(cumOptions[i]),
+          netFlow: round(p.netFlow + p.entryFlow),
+        }
+      }),
     }
-    cumulative.set(d, { income, options, invested })
   }
+
+  const dates = daily.points.map((p) => p.date)
+  const cumIncome = sweep(dates, income)
+  const cumOptions = sweep(dates, options)
+  const scopedByLabel = labelIds.length > 0
+  const cumInvested = sweep(dates, scopedByLabel ? capital : contributions)
+  const cumDistributions = sweep(dates, scopedByLabel ? distributions : [])
 
   return {
     generation: daily.generation,
-    points: daily.points.map((p) => {
-      const c = cumulative.get(p.date) ?? { income: 0, options: 0, invested: 0 }
-      return {
-        date: p.date,
-        value: p.value,
-        capitalBasis: p.remainingBasis,
-        invested: round(c.invested),
-        cumulativeIncome: round(c.income),
-        cumulativeOptions: round(c.options),
-      }
-    }),
+    points: daily.points.map((p, i) => ({
+      date: p.date,
+      value: p.value,
+      capitalBasis: p.remainingBasis,
+      invested: round(cumInvested[i]),
+      cumulativeIncome: round(cumIncome[i]),
+      cumulativeOptions: round(cumOptions[i]),
+      // A dividend leaves the scope (a distribution), so the label's flow is the
+      // capital delta minus the dividend delta. First point: no prior day, no flow.
+      netFlow: scopedByLabel
+        ? round(
+            i === 0 ? 0 : cumInvested[i] - cumInvested[i - 1] - (cumDistributions[i] - cumDistributions[i - 1]),
+          )
+        : undefined,
+    })),
   }
 }
+
 /**
  * Flow-mirrored benchmark series for the scoped accounts (feature #253,
  * sub-issue #273).
@@ -164,60 +264,44 @@ export async function getScopedBenchmarkSeries(
     return r ? amount * r.rate : null
   }
 
-  const scopeCondition = publishedFactsCondition(chartEventFacts.portfolioId, chartEventFacts.generation, published)
-  const positionScope = publishedFactsCondition(chartPositionDaily.portfolioId, chartPositionDaily.generation, published)
-  const flowConds = [
-    scopeCondition,
-    gte(chartEventFacts.eventDate, opts.from),
-    lte(chartEventFacts.eventDate, opts.to),
-    inArray(chartEventFacts.receiptKind, ["contribution", "withdrawal"]),
-  ]
-  if (labelIds.length > 0) {
-    const labelled = db
-      .select({ id: positionLabels.positionId })
-      .from(positionLabels)
-      .where(inArray(positionLabels.labelId, labelIds))
-    flowConds.push(inArray(chartEventFacts.positionId, labelled))
-  }
-  const flowRows = await db
-    .select({
-      date: chartEventFacts.eventDate,
-      kind: chartEventFacts.receiptKind,
-      amount: chartEventFacts.amountBase,
-      baseCurrency: portfolios.baseCurrency,
-    })
-    .from(chartEventFacts)
-    .innerJoin(portfolios, eq(portfolios.id, chartEventFacts.portfolioId))
-    .where(and(...flowConds))
-
+  // #156 — the mirror is neutral to the SAME flows the portfolio return is (see
+  // getScopedPerformance): `net_flow` for whole accounts, trade flows for labels, and
+  // it is seeded with the scope's value on its first visible day. The series is in the
+  // accounts' base currency; it is converted into the display currency once.
+  const perf = await getScopedPerformance(db, published, { from: opts.from, to: opts.to, labelIds })
+  const [firstPublished] = published
+  const [pfBase] = await db
+    .select({ baseCurrency: portfolios.baseCurrency })
+    .from(portfolios)
+    .where(eq(portfolios.id, firstPublished.portfolioId))
+    .limit(1)
+  const toDisplay = await convert((pfBase?.baseCurrency ?? base).toUpperCase(), 1)
   const flows = new Map<string, number>()
-  for (const r of flowRows) {
-    const amount = Number(r.amount)
-    if (!Number.isFinite(amount)) continue
-    const converted = await convert(r.baseCurrency || "", Math.abs(amount))
-    if (converted == null) continue
-    const delta = r.kind === "contribution" ? converted : -converted
-    flows.set(r.date, (flows.get(r.date) ?? 0) + delta)
-  }
-
-  // Seed = the scoped portfolio value at the first visible day, converted into
-  // the display currency (per account base, then summed).
-  const daily = await getScopedDailySeries(db, published, opts.from, opts.to, labelIds)
-  const firstDay = daily.points[0]?.date
   let seedValue = 0
-  if (firstDay) {
-    const seedRows = await db
-      .select({
-        baseCurrency: portfolios.baseCurrency,
-        value: sql<string>`coalesce(sum(${chartPositionDaily.value}), 0)`,
-      })
-      .from(chartPositionDaily)
-      .innerJoin(portfolios, eq(portfolios.id, chartPositionDaily.portfolioId))
-      .where(and(positionScope, eq(chartPositionDaily.day, firstDay)))
-      .groupBy(portfolios.id, portfolios.baseCurrency)
-    for (const r of seedRows) {
-      const converted = await convert(r.baseCurrency || "", Number(r.value))
-      if (converted != null) seedValue += converted
+  if (toDisplay != null) {
+    seedValue = (perf.points[0]?.value ?? 0) * toDisplay
+    if (perf.points[0]?.netFlow !== undefined) {
+      for (const p of perf.points) if (p.netFlow) flows.set(p.date, p.netFlow * toDisplay)
+    } else {
+      // Legacy scope (no snapshots yet): the cash-ledger events by their own date, as
+      // before, so a flow dated past the last fact day is not lost.
+      const flowRows = await db
+        .select({ date: chartEventFacts.eventDate, kind: chartEventFacts.receiptKind, amount: chartEventFacts.amountBase })
+        .from(chartEventFacts)
+        .where(
+          and(
+            publishedFactsCondition(chartEventFacts.portfolioId, chartEventFacts.generation, published),
+            gte(chartEventFacts.eventDate, opts.from),
+            lte(chartEventFacts.eventDate, opts.to),
+            inArray(chartEventFacts.receiptKind, ["contribution", "withdrawal"]),
+          ),
+        )
+      for (const r of flowRows) {
+        const amount = Number(r.amount)
+        if (!Number.isFinite(amount)) continue
+        const delta = (r.kind === "contribution" ? 1 : -1) * Math.abs(amount) * toDisplay
+        flows.set(r.date, (flows.get(r.date) ?? 0) + delta)
+      }
     }
   }
 
@@ -280,10 +364,11 @@ function quarterOf(date: string): { key: string; year: number; q: number; start:
 export function quarterlyReturns(series: ScopedPerformancePoint[], now: Date = new Date()): QuarterlyReturnPoint[] {
   if (series.length === 0) return []
 
-  // Flow-neutral index over the whole series; daily flows are the change in
-  // cumulative external net contributions (invested).
+  // Flow-neutral index over the whole series. The flow is the point's `netFlow` (#156:
+  // the same one /analytics is neutral to); a legacy point without it falls back to the
+  // change in cumulative net contributions.
   const values = series.map((p) => p.value)
-  const flows = series.map((p, i) => (i === 0 ? 0 : p.invested - series[i - 1].invested))
+  const flows = series.map((p, i) => p.netFlow ?? (i === 0 ? 0 : p.invested - series[i - 1].invested))
   const twrIndex = buildTwr(values, flows)
 
   const groups = new Map<string, { endingValue: number; invested: number; twrIndex: number; partial: boolean }>()
