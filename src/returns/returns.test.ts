@@ -8,7 +8,10 @@
  * agrees on.
  */
 import { describe, expect, it } from "vitest"
+import { calculateTimeWeightedReturn } from "@railpath/finance-toolkit"
 import {
+  guardDays,
+  GUARD_K,
   buildSimple,
   buildDailyReturns,
   chainReturns,
@@ -55,6 +58,64 @@ describe("buildDailyReturns / buildTwr (TWR, library-backed)", () => {
 
   it("chains sub-period returns into an index starting at 1", () => {
     expect(chainReturns([0.1, -0.5])).toEqual([1, 1.1, 0.55])
+  })
+})
+
+describe("buildDailyReturns — guard days (#152)", () => {
+  it("a series with no guard day is exactly what the library returns", () => {
+    // Deterministic walk with deposits and withdrawals of at most ~15 % of the value.
+    const values: number[] = [1000]
+    const flows: number[] = [0]
+    let seed = 7
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647)
+    for (let i = 1; i < 400; i++) {
+      const prev = values[i - 1]
+      const flow = rnd() < 0.1 ? (rnd() - 0.5) * 0.3 * prev : 0
+      flows.push(flow)
+      values.push((prev + flow) * (1 + (rnd() - 0.5) * 0.04))
+    }
+    expect(guardDays(values, flows)).toEqual([])
+    const lib = calculateTimeWeightedReturn({ portfolioValues: values, cashFlows: flows, annualizationFactor: 365 }).periodReturns
+    expect(buildDailyReturns(values, flows)).toEqual(lib)
+  })
+
+  it("XTB's liquidation days stay bounded instead of +60 % and +81 %", () => {
+    // 2022-03-07 and 2022-03-08, prod: denominators 557.9 (21 % of V) and 22.8 (2.6 % of V).
+    const values = [2599.6, 892.8, 41.3]
+    const flows = [0, -2041.7, -870]
+    expect(guardDays(values, flows)).toEqual([0, 1])
+    const r = buildDailyReturns(values, flows)
+    expect(Math.abs(r[1])).toBeLessThan(0.05)
+    expect(Math.abs(r[0])).toBeLessThan(0.25)
+    const index = buildTwr(values, flows)
+    expect(index[2]).toBeGreaterThan(100)
+    expect(index[2]).toBeLessThan(140)
+  })
+
+  it("an outflow larger than the value held never drives the index to or below zero", () => {
+    // Equate+ 2022-10-14: V 47 194, net outflow 51 469 (denominator < 0).
+    const values = [47194, 100, 80, 90]
+    const flows = [0, -51469, 0, 0]
+    expect(guardDays(values, flows)).toEqual([0])
+    const index = buildTwr(values, flows)
+    for (const v of index) expect(v).toBeGreaterThan(0)
+  })
+
+  it("a total loss is clamped above -100 % so the index stays positive", () => {
+    const r = buildDailyReturns([100, 0, 50], [0, 0, 10])
+    expect(r[0]).toBeGreaterThan(-1)
+    expect(chainReturns(r).every((v) => v > 0)).toBe(true)
+  })
+
+  it("nothing held and a negative denominator is a 0 return, not a garbage ratio", () => {
+    const r = buildDailyReturns([-10, 5, 6], [0, -40, 0])
+    expect(r[0]).toBe(0)
+  })
+
+  it("guardDays flags a day exactly at the threshold and not one above it", () => {
+    const at = guardDays([100, 50], [0, -(100 - GUARD_K * 100)])
+    expect(at).toEqual([0])
+    expect(guardDays([100, 50], [0, -(100 - GUARD_K * 100) + 1])).toEqual([])
   })
 })
 

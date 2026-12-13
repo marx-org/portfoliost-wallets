@@ -10,7 +10,7 @@
 
 export { DAYS_PER_YEAR, daysBetween } from "./dates.js"
 export { buildSimple } from "./simple.js"
-export { buildDailyReturns, chainReturns, buildTwr } from "./twr.js"
+export { buildDailyReturns, chainReturns, buildTwr, guardDays, GUARD_K } from "./twr.js"
 export { xirr, buildMwr, moneyWeightedRate } from "./mwr.js"
 export { annualizedReturn, periodReturnPercent, annualizedReturnWithheldReason } from "./annualize.js"
 export { buildMonthlyReturns } from "./monthly.js"

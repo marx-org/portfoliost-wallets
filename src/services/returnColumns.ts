@@ -17,7 +17,7 @@
 import { and, asc, desc, eq } from "drizzle-orm"
 import type { DB } from "../db/index.js"
 import { portfolios, valueSnapshots } from "../db/schema.js"
-import { buildSimple, buildTwr, buildMwr } from "../returns/index.js"
+import { buildSimple, buildTwr, buildMwr, guardDays } from "../returns/index.js"
 
 // Re-export the engine so existing importers (`mergedAnalytics`, `backfill`,
 // `charting/performance`, `routes/portfolios`, `riskMetrics`) keep working.
@@ -75,6 +75,13 @@ export async function recomputeReturnColumns(db: DB, portfolioId: string): Promi
   const simple = buildSimple(values)
   const twr = buildTwr(values, flows)
   const mwr = buildMwr(values, flows, dates)
+
+  // #152 — days on which the TWR guard replaced the start-of-day denominator. Logged
+  // once per recompute (not per read) so a restated history is traceable.
+  const guarded = guardDays(values, flows).map((i) => dates[i + 1])
+  if (guarded.length > 0) {
+    console.warn(`[twr-guard] portfolio ${portfolioId}: ${guarded.length} guard day(s): ${guarded.slice(0, 20).join(",")}`)
+  }
 
   // Bulk update in chunks to avoid huge parameter lists
   const CHUNK = 100
