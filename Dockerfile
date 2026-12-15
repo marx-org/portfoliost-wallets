@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM ghcr.io/marx-org/base-node:22-alpine@sha256:4c555748c9819babb757c7c328a12443b9d242edcfcc11cd196c24623dc704dd
+FROM ghcr.io/marx-org/base-node:22-alpine@sha256:01d97d106626a2aae06b3af74986925ec344b3cb351d69f429bf03199404d9ce
 
 WORKDIR /app
 
