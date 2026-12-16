@@ -10,11 +10,21 @@ import {
   type FifoRow,
 } from "../services/fifo.js"
 import { getDb, type DB } from "../db/index.js"
-import { positions, portfolios, portfolioTransactions, splitEvents } from "../db/schema.js"
+import {
+  positions,
+  portfolios,
+  portfolioTransactions,
+  splitEvents,
+  portfolioBackfillMetadata,
+  chartProjectionState,
+} from "../db/schema.js"
 import { positionInPortfolio } from "../db/position-membership.js"
+import { recalcQueueSnapshot } from "../services/backfill-runner.js"
+import { gracePendingPortfolios } from "../services/recalc-queue.js"
 import type { components } from "../generated/api-types"
 
 type ApplySplitResponse = components["schemas"]["ApplySplitResponse"]
+type RecalcStatus = components["schemas"]["RecalcStatus"]
 
 const round2 = (n: number) => Math.round(n * 100) / 100
 const round8 = (n: number) => Math.round(n * 1e8) / 1e8
@@ -196,6 +206,90 @@ export function createInternalRoutes(db?: DB) {
       return c.json({ asOf, portfolios: out })
     } catch (err) {
       console.error("[internal] cash-balances", err)
+      return c.json({ message: "Internal error" }, 500)
+    }
+  })
+
+  /**
+   * pfire-docs #312 — recalculation status visibility.
+   *
+   * The recalc drain is invisible from outside the wallets pod: the runner
+   * (one pass at a time cluster-wide, FIFO) keeps its queue in memory, and the
+   * persisted `portfolio_backfill_metadata.status` is written at PASS START —
+   * so during the grace/queue window the DB still says `complete` while a
+   * re-import is coalescing. This endpoint is the one read that stitches the
+   * two truths together: the in-process runner snapshot (active pass, queued
+   * passes, grace-pending portfolios) joined with each portfolio's persisted
+   * backfill metadata and charting projection state.
+   *
+   * Wallets runs replicas=1, so the in-process snapshot is the whole truth;
+   * the metadata alone must never be presented as queue truth (it lags the
+   * enqueue by design). Admin proxies this through
+   * `GET /api/admin/recalc/status`.
+   */
+  routes.get("/recalc-status", async (c) => {
+    const database = getDbInstance()
+    try {
+      const rows = await database
+        .select({
+          portfolioId: portfolios.id,
+          name: portfolios.name,
+          backfillStatus: portfolioBackfillMetadata.status,
+          backfillStartedAt: portfolioBackfillMetadata.startedAt,
+          backfillCompletedAt: portfolioBackfillMetadata.completedAt,
+          backfillErrorMessage: portfolioBackfillMetadata.errorMessage,
+          chartingStatus: chartProjectionState.status,
+          chartingDirtyFrom: chartProjectionState.dirtyFrom,
+          chartingVersion: chartProjectionState.version,
+          chartingUpdatedAt: chartProjectionState.updatedAt,
+        })
+        .from(portfolios)
+        .leftJoin(
+          portfolioBackfillMetadata,
+          eq(portfolioBackfillMetadata.portfolioId, portfolios.id),
+        )
+        .leftJoin(chartProjectionState, eq(chartProjectionState.portfolioId, portfolios.id))
+        .orderBy(portfolios.name)
+
+      // timestamp columns come back as Date (postgres.js and PGlite alike);
+      // `date` columns as strings — normalize both to the contract's ISO forms.
+      const iso = (v: Date | string | null | undefined): string | null =>
+        v == null ? null : v instanceof Date ? v.toISOString() : String(v)
+
+      const status: RecalcStatus = {
+        generatedAt: new Date().toISOString(),
+        runner: { ...recalcQueueSnapshot(), gracePending: gracePendingPortfolios() },
+        portfolios: rows.map((r) => {
+          // The status columns are text with the writers pinned to these values
+          // (setBackfillStatus: pending|complete|failed; the charting projection:
+          // pending|complete|failed|stale), so the cast matches the contract enum.
+          const backfill =
+            r.backfillStatus == null
+              ? null
+              : {
+                  status: r.backfillStatus as "pending" | "complete" | "failed",
+                  startedAt: iso(r.backfillStartedAt),
+                  completedAt: iso(r.backfillCompletedAt),
+                  errorMessage: r.backfillErrorMessage ?? null,
+                }
+          // Both fields describe the SAME row: a row exists iff status is set,
+          // and `updated_at` is not-null by schema. If that ever stops holding,
+          // report no charting state rather than a half-made-up row.
+          const charting =
+            r.chartingStatus == null || r.chartingUpdatedAt == null
+              ? null
+              : {
+                  status: r.chartingStatus as "pending" | "complete" | "failed" | "stale",
+                  dirtyFrom: r.chartingDirtyFrom == null ? null : String(r.chartingDirtyFrom),
+                  version: r.chartingVersion ?? 0,
+                  updatedAt: iso(r.chartingUpdatedAt) as string,
+                }
+          return { portfolioId: r.portfolioId, name: r.name, backfill, charting }
+        }),
+      }
+      return c.json(status satisfies RecalcStatus)
+    } catch (err) {
+      console.error("[internal] recalc-status", err)
       return c.json({ message: "Internal error" }, 500)
     }
   })

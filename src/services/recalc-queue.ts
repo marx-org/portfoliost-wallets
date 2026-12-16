@@ -87,6 +87,18 @@ export function notifyTransactionsChanged(db: DB, portfolioId: string, authToken
   }, GRACE_MS)
 }
 
+/**
+ * pfire-docs #312 — portfolio ids whose mutation-coalescing grace timer is
+ * still pending. These are queued nowhere and active nowhere: the notify has
+ * landed but the pass has not been enqueued yet, and the persisted
+ * `portfolio_backfill_metadata` still reads `complete` for exactly this
+ * window. The route (`GET /internal/recalc-status`) stitches this into the
+ * runner snapshot so the admin panel can see the whole drain.
+ */
+export function gracePendingPortfolios(): string[] {
+  return [...jobs.keys()]
+}
+
 /** Test-only: clear in-flight state so suites don't leak across cases. */
 export function __resetRecalcQueueForTests(): void {
   for (const job of jobs.values()) {

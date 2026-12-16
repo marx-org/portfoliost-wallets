@@ -38,12 +38,19 @@ interface RunnerTask {
   portfolioId: string
   run: (signal: AbortSignal) => Promise<void>
   restarts: number
+  /**
+   * When this portfolio's pending slot first appeared. Stable across a
+   * replace (latest state wins, one slot per portfolio) and across an
+   * abort/requeue: it is the "waiting since" the snapshot reports (pfire-docs
+   * #312), not the time the current run fn was installed.
+   */
+  enqueuedAt: Date
   /** Resolves when this enqueue's slot is finally consumed (or superseded). */
   done?: () => void
 }
 
 const queued: RunnerTask[] = []
-let active: { task: RunnerTask; controller: AbortController } | null = null
+let active: { task: RunnerTask; controller: AbortController; startedAt: Date } | null = null
 let pumping = false
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -87,7 +94,7 @@ export function enqueueBackfill(
     existing.done?.()
     existing.done = done
   } else {
-    queued.push({ portfolioId, run, restarts: 0, done })
+    queued.push({ portfolioId, run, restarts: 0, enqueuedAt: new Date(), done })
   }
   void pump()
   return donePromise
@@ -98,6 +105,33 @@ export function abortActiveBackfill(portfolioId: string): void {
   if (active && active.task.portfolioId === portfolioId) {
     active.task.restarts++
     active.controller.abort()
+  }
+}
+
+/**
+ * pfire-docs #312 — read-only snapshot of the runner's in-memory state, for
+ * `GET /internal/recalc-status`. The queue/active state above is the ONLY
+ * truth for "queued"/"running": the persisted `portfolio_backfill_metadata`
+ * row is written at pass START, so during the grace/queue window the DB still
+ * says `complete`. Wallets runs replicas=1 (same assumption as this module's
+ * serialization), so an in-process read is safe; the state itself stays
+ * private — this snapshot is its only reader.
+ *
+ * `gracePending` portfolios live in recalc-queue, not here (its timers have
+ * not fired, so nothing is queued yet); the route stitches the two together.
+ */
+export function recalcQueueSnapshot(): {
+  active: { portfolioId: string; startedAt: string } | null
+  queued: Array<{ portfolioId: string; enqueuedAt: string }>
+} {
+  return {
+    active: active
+      ? { portfolioId: active.task.portfolioId, startedAt: active.startedAt.toISOString() }
+      : null,
+    queued: queued.map((t) => ({
+      portfolioId: t.portfolioId,
+      enqueuedAt: t.enqueuedAt.toISOString(),
+    })),
   }
 }
 
@@ -114,7 +148,7 @@ async function pump(): Promise<void> {
       const task = queued.shift()
       if (!task) break
       const controller = new AbortController()
-      active = { task, controller }
+      active = { task, controller, startedAt: new Date() }
       try {
         await task.run(controller.signal)
       } catch (err) {

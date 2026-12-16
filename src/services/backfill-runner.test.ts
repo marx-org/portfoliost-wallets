@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   abortActiveBackfill,
   enqueueBackfill,
+  recalcQueueSnapshot,
   __resetBackfillRunnerForTests,
   boundedRestartDelayMs,
   MAX_RESTART_DELAY_MS,
@@ -190,6 +191,79 @@ describe("backfill-runner (serialized recompute passes)", () => {
     })
     expect(ran).toBe(true)
     errSpy.mockRestore()
+  })
+})
+
+describe("recalcQueueSnapshot (pfire-docs #312)", () => {
+  it("reports the active pass and the FIFO queue with ISO timestamps", async () => {
+    let releaseA: () => void = () => {}
+    const gateA = new Promise<void>((r) => (releaseA = r))
+
+    const a = enqueueBackfill("pf-a", () => gateA.then(() => undefined))
+    const b = enqueueBackfill("pf-b", async () => {})
+
+    await vi.advanceTimersByTimeAsync(0)
+
+    const snap = recalcQueueSnapshot()
+    expect(snap.active?.portfolioId).toBe("pf-a")
+    expect(snap.active?.startedAt).toBe(new Date().toISOString())
+    expect(snap.queued.map((t) => t.portfolioId)).toEqual(["pf-b"])
+    expect(snap.queued[0]?.enqueuedAt).toBe(new Date().toISOString())
+
+    releaseA()
+    await Promise.all([a, b])
+    expect(recalcQueueSnapshot()).toEqual({ active: null, queued: [] })
+  })
+
+  it("a queued replace keeps the original enqueuedAt — waiting since, not re-stamped", async () => {
+    let releaseX: () => void = () => {}
+    const gateX = new Promise<void>((r) => (releaseX = r))
+    const x = enqueueBackfill("pf-x", () => gateX.then(() => undefined))
+    await vi.advanceTimersByTimeAsync(0)
+
+    // pf-y queues behind the active pf-x.
+    const y1 = enqueueBackfill("pf-y", async () => {})
+    await vi.advanceTimersByTimeAsync(0)
+    const firstEnqueuedAt = recalcQueueSnapshot().queued[0]?.enqueuedAt
+
+    // Later, a newer notify replaces the queued run fn (latest state wins).
+    await vi.advanceTimersByTimeAsync(5000)
+    const y2 = enqueueBackfill("pf-y", async () => {})
+    const snap = recalcQueueSnapshot()
+    expect(snap.queued).toHaveLength(1)
+    expect(snap.queued[0]?.enqueuedAt).toBe(firstEnqueuedAt)
+
+    releaseX()
+    await Promise.all([x, y1, y2])
+  })
+
+  it("an aborted pass re-runs after the grace delay, with a fresh startedAt", async () => {
+    const gate = new Promise<void>(() => {}) // never resolves — pass is killed
+    const p = enqueueBackfill("pf", (signal) =>
+      Promise.race([
+        gate,
+        new Promise<void>((_, rej) =>
+          signal.addEventListener("abort", () => rej(new Error("aborted"))),
+        ),
+      ]),
+    )
+    await vi.advanceTimersByTimeAsync(0)
+    const firstStart = recalcQueueSnapshot().active?.startedAt
+    expect(firstStart).toBe(new Date().toISOString())
+
+    abortActiveBackfill("pf")
+    // The restart delay elapses and the task goes back to the FRONT of the
+    // queue — and is re-pumped at once, so the snapshot shows it ACTIVE again
+    // (never queued), with a fresh startedAt. The slot's own enqueuedAt is
+    // NOT re-stamped (same task object), but that is unobservable here: a
+    // re-queued head never waits in the queue behind anything.
+    await vi.advanceTimersByTimeAsync(GRACE_MS)
+    const snap = recalcQueueSnapshot()
+    expect(snap.active?.portfolioId).toBe("pf")
+    expect(snap.active?.startedAt).not.toBe(firstStart)
+    expect(snap.queued).toEqual([])
+
+    void p
   })
 })
 

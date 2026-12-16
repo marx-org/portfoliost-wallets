@@ -1,11 +1,19 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { Hono } from "hono"
 import { eq } from "drizzle-orm"
 import { createInternalRoutes } from "./internal.js"
 import { createImportRoutes } from "./import.js"
 import { makeHarness, insertPosition, type Harness } from "./test-utils.js"
-import { portfolios, positions, portfolioTransactions, splitEvents } from "../db/schema.js"
+import {
+  portfolios,
+  positions,
+  portfolioTransactions,
+  splitEvents,
+  portfolioBackfillMetadata,
+  chartProjectionState,
+} from "../db/schema.js"
 import { positionInPortfolio } from "../db/position-membership.js"
+import { notifyTransactionsChanged, __resetRecalcQueueForTests } from "../services/recalc-queue.js"
 
 async function boot() {
   const h = await makeHarness()
@@ -521,5 +529,109 @@ describe("§63.4: GET /internal/cash-balances", () => {
 
     const res = await h.app.request("/internal/cash-balances?asOf=2024-02-01")
     expect(res.status).toBe(500)
+  })
+})
+
+/**
+ * pfire-docs #312 — recalculation status visibility.
+ *
+ * The persisted backfill status is written at PASS START, so during the
+ * grace/queue window the DB still says `complete` while a re-import is
+ * coalescing. The route must stitch the in-process runner truth (active /
+ * queued / gracePending) with the persisted rows — the metadata alone is
+ * never queue truth.
+ */
+describe("GET /internal/recalc-status (pfire-docs #312)", () => {
+  // The import-based suites above fire `notifyTransactionsChanged` and leave
+  // grace jobs in the module-level map; the queue state is process-wide, so
+  // this suite must start (and end) from a clean one or `gracePending` leaks
+  // across tests.
+  beforeEach(() => {
+    __resetRecalcQueueForTests()
+  })
+  afterEach(() => {
+    __resetRecalcQueueForTests()
+  })
+
+  it("an empty queue reports terminal state: runner empty, persisted rows pass through", async () => {
+    const h = await boot()
+    const { portfolioId } = await seedPortfolio(h)
+    await h.db.insert(portfolioBackfillMetadata).values({
+      portfolioId,
+      status: "complete",
+      startedAt: new Date("2026-12-16T10:00:00Z"),
+      completedAt: new Date("2026-12-16T10:02:00Z"),
+    })
+    await h.db.insert(chartProjectionState).values({
+      portfolioId,
+      generation: 3,
+      version: 2,
+      status: "complete",
+      dirtyFrom: null,
+      updatedAt: new Date("2026-12-16T10:02:00Z"),
+    })
+    // A portfolio with neither row yet — backfill/charting must read null,
+    // not a made-up status.
+    await h.db.insert(portfolios).values({
+      userId: "user-1",
+      name: "Bez wierszy",
+      baseCurrency: "PLN",
+    })
+
+    const res = await h.app.request("/internal/recalc-status")
+    expect(res.status).toBe(200)
+    const body = await res.json()
+
+    expect(body.runner).toEqual({ active: null, queued: [], gracePending: [] })
+    expect(typeof body.generatedAt).toBe("string")
+    expect(body.portfolios).toHaveLength(2)
+
+    const done = body.portfolios.find((p: { portfolioId: string }) => p.portfolioId === portfolioId)
+    expect(done.name).toBe("Transakcje")
+    expect(done.backfill).toEqual({
+      status: "complete",
+      startedAt: "2026-12-16T10:00:00.000Z",
+      completedAt: "2026-12-16T10:02:00.000Z",
+      errorMessage: null,
+    })
+    expect(done.charting).toEqual({
+      status: "complete",
+      dirtyFrom: null,
+      version: 2,
+      updatedAt: "2026-12-16T10:02:00.000Z",
+    })
+
+    const bare = body.portfolios.find((p: { name: string }) => p.name === "Bez wierszy")
+    expect(bare.backfill).toBeNull()
+    expect(bare.charting).toBeNull()
+  })
+
+  it("the grace window is visible: a mutation notify shows up before anything is queued", async () => {
+    // The whole point of #312: during the coalescing grace the persisted
+    // status still says `complete` and the runner queue is empty — the ONLY
+    // place this portfolio is visible is `gracePending`.
+    const h = await boot()
+    const { portfolioId } = await seedPortfolio(h)
+    await h.db.insert(portfolioBackfillMetadata).values({ portfolioId, status: "complete" })
+
+    notifyTransactionsChanged(h.db, portfolioId, "token")
+
+    const res = await h.app.request("/internal/recalc-status")
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.runner.gracePending).toContain(portfolioId)
+    expect(body.runner.queued).toEqual([])
+    expect(body.runner.active).toBeNull()
+    // ...and the persisted row lags by design: it still reads complete.
+    expect(
+      body.portfolios.find((p: { portfolioId: string }) => p.portfolioId === portfolioId).backfill.status,
+    ).toBe("complete")
+  })
+
+  it("needs no JWT (internal network only)", async () => {
+    const h = await boot()
+    await seedPortfolio(h)
+    const res = await h.app.request("/internal/recalc-status")
+    expect(res.status).toBe(200)
   })
 })
