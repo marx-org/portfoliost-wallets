@@ -11,6 +11,8 @@ import {
   splitEvents,
   portfolioBackfillMetadata,
   chartProjectionState,
+  labels,
+  positionLabels,
 } from "../db/schema.js"
 import { positionInPortfolio } from "../db/position-membership.js"
 import { notifyTransactionsChanged, __resetRecalcQueueForTests } from "../services/recalc-queue.js"
@@ -707,5 +709,95 @@ describe("POST /internal/recompute/:portfolioId (pfire-docs #313)", () => {
     delete process.env.INSTRUMENTS_SERVICE_TOKEN
     const res = await recompute(h, portfolioId)
     expect(res.status).toBe(500)
+  })
+})
+
+/**
+ * pfire-docs #317 — `derivedFrom` on virtual portfolios: the real portfolios
+ * whose positions carry the virtual's label (the set the #314 cascade arms)
+ * and how many of them currently have stale chart facts. Real portfolios get
+ * null — they own their chart facts and carry the warning themselves.
+ */
+describe("GET /internal/recalc-status — derivedFrom (pfire-docs #317)", () => {
+  beforeEach(() => {
+    __resetRecalcQueueForTests()
+  })
+  afterEach(() => {
+    __resetRecalcQueueForTests()
+  })
+
+  async function seedDerivedFixture(h: Harness) {
+    const userId = "user-1"
+    const [l] = await h.db.insert(labels).values({ userId, name: "L317", color: "#111111" }).returning()
+    // Two real portfolios, each with one position carrying L; p1's chart
+    // facts are stale, p2's are complete.
+    const [p1] = await h.db
+      .insert(portfolios)
+      .values({ userId, name: "P1-317", baseCurrency: "PLN" })
+      .returning()
+    const [p2] = await h.db
+      .insert(portfolios)
+      .values({ userId, name: "P2-317", baseCurrency: "PLN" })
+      .returning()
+    const [p3] = await h.db
+      .insert(portfolios)
+      .values({ userId, name: "P3-317 unrelated", baseCurrency: "PLN" })
+      .returning()
+    const x1 = await insertPosition(h.db, {
+      userId, portfolioId: p1.id, symbol: "AAPL", quantity: "1",
+      averageCostBasis: "1", instrumentCurrency: "USD", assetType: "STOCK",
+    })
+    const x2 = await insertPosition(h.db, {
+      userId, portfolioId: p2.id, symbol: "MSFT", quantity: "1",
+      averageCostBasis: "1", instrumentCurrency: "USD", assetType: "STOCK",
+    })
+    await insertPosition(h.db, {
+      userId, portfolioId: p3.id, symbol: "INTC", quantity: "1",
+      averageCostBasis: "1", instrumentCurrency: "USD", assetType: "STOCK",
+    })
+    await h.db.insert(positionLabels).values([
+      { positionId: x1.id, labelId: l.id },
+      { positionId: x2.id, labelId: l.id },
+    ])
+    await h.db.insert(chartProjectionState).values([
+      { portfolioId: p1.id, generation: 1, version: 1, status: "stale", dirtyFrom: null, updatedAt: new Date() },
+      { portfolioId: p2.id, generation: 1, version: 1, status: "complete", dirtyFrom: null, updatedAt: new Date() },
+    ])
+    // The virtual over L, and a label-less virtual.
+    const [v] = await h.db
+      .insert(portfolios)
+      .values({ userId, name: "V: L317", baseCurrency: "PLN", isVirtual: true, labelId: l.id })
+      .returning()
+    const [vNoLabel] = await h.db
+      .insert(portfolios)
+      .values({ userId, name: "V: no label", baseCurrency: "PLN", isVirtual: true })
+      .returning()
+    return { l, p1, p2, p3, v, vNoLabel }
+  }
+
+  it("virtuals get the member set + stale count; real and unrelated portfolios get null", async () => {
+    const h = await boot()
+    const s = await seedDerivedFixture(h)
+
+    const res = await h.app.request("/internal/recalc-status")
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    const rowOf = (id: string) => body.portfolios.find((p: { portfolioId: string }) => p.portfolioId === id)
+
+    // P1 + P2 carry the label; P1 is stale → {2, 1}. P3 is unrelated.
+    expect(rowOf(s.v.id).derivedFrom).toEqual({ members: 2, staleMembers: 1 })
+    expect(rowOf(s.p1.id).derivedFrom).toBeNull()
+    expect(rowOf(s.p2.id).derivedFrom).toBeNull()
+    expect(rowOf(s.p3.id).derivedFrom).toBeNull()
+  })
+
+  it("a label-less virtual has zero members, not an error", async () => {
+    const h = await boot()
+    const s = await seedDerivedFixture(h)
+
+    const res = await h.app.request("/internal/recalc-status")
+    const body = await res.json()
+    const row = body.portfolios.find((p: { portfolioId: string }) => p.portfolioId === s.vNoLabel.id)
+    expect(row.derivedFrom).toEqual({ members: 0, staleMembers: 0 })
   })
 })
