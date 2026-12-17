@@ -17,6 +17,8 @@ import {
   splitEvents,
   portfolioBackfillMetadata,
   chartProjectionState,
+  positionLabels,
+  positionPortfolios,
 } from "../db/schema.js"
 import { positionInPortfolio } from "../db/position-membership.js"
 import { recalcQueueSnapshot } from "../services/backfill-runner.js"
@@ -237,6 +239,8 @@ export function createInternalRoutes(db?: DB) {
         .select({
           portfolioId: portfolios.id,
           name: portfolios.name,
+          isVirtual: portfolios.isVirtual,
+          labelId: portfolios.labelId,
           backfillStatus: portfolioBackfillMetadata.status,
           backfillStartedAt: portfolioBackfillMetadata.startedAt,
           backfillCompletedAt: portfolioBackfillMetadata.completedAt,
@@ -253,6 +257,27 @@ export function createInternalRoutes(db?: DB) {
         )
         .leftJoin(chartProjectionState, eq(chartProjectionState.portfolioId, portfolios.id))
         .orderBy(portfolios.name)
+
+      // pfire-docs #317 — the membership map behind `derivedFrom`: every
+      // (label, portfolio) pair through which a position carries the label.
+      // A virtual's chart is derived at read time from the REAL portfolios in
+      // its label's set (virtuals own no chart facts), so the set is exactly
+      // what the #314 cascade arms — the marker must not drift from it.
+      const memberships = await database
+        .select({ labelId: positionLabels.labelId, portfolioId: positionPortfolios.portfolioId })
+        .from(positionLabels)
+        .innerJoin(positionPortfolios, eq(positionPortfolios.positionId, positionLabels.positionId))
+      const byLabel = new Map<string, Set<string>>()
+      for (const m of memberships) {
+        let set = byLabel.get(m.labelId)
+        if (!set) {
+          set = new Set()
+          byLabel.set(m.labelId, set)
+        }
+        set.add(m.portfolioId)
+      }
+      const chartingByPortfolio = new Map(rows.map((r) => [r.portfolioId, r.chartingStatus]))
+      const virtualById = new Map(rows.map((r) => [r.portfolioId, r.isVirtual]))
 
       // timestamp columns come back as Date (postgres.js and PGlite alike);
       // `date` columns as strings — normalize both to the contract's ISO forms.
@@ -287,7 +312,22 @@ export function createInternalRoutes(db?: DB) {
                   version: r.chartingVersion ?? 0,
                   updatedAt: iso(r.chartingUpdatedAt) as string,
                 }
-          return { portfolioId: r.portfolioId, name: r.name, backfill, charting }
+          // pfire-docs #317 — virtual portfolios only: the real portfolios
+          // their chart is derived from, and how many of them are stale.
+          // Members are REAL portfolios (the derivation reads real accounts;
+          // a virtual never derives from another virtual) and never itself.
+          const derivedFrom = r.isVirtual
+            ? (() => {
+                const members = [...(r.labelId ? byLabel.get(r.labelId) ?? [] : [])].filter(
+                  (id) => id !== r.portfolioId && virtualById.get(id) === false,
+                )
+                return {
+                  members: members.length,
+                  staleMembers: members.filter((id) => chartingByPortfolio.get(id) === "stale").length,
+                }
+              })()
+            : null
+          return { portfolioId: r.portfolioId, name: r.name, backfill, charting, derivedFrom }
         }),
       }
       return c.json(status satisfies RecalcStatus)

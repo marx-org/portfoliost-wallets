@@ -5062,6 +5062,12 @@ export interface components {
             backfill: components["schemas"]["RecalcStatusBackfill"] | null;
             /** @description Persisted chart_projection_state row; null when the portfolio has never been projected. `dirtyFrom` is the earliest date whose chart facts are stale. */
             charting: components["schemas"]["RecalcStatusCharting"] | null;
+            /** @description Virtual portfolios only (pfire-docs #317): the real portfolios whose positions carry the virtual's label — the accounts a virtual chart is DERIVED from at read time, because virtuals own no chart facts of their own (that is why their `charting` is null and they emit no stale warning). `members` counts those portfolios (the same set the recalc cascade arms), `staleMembers` how many of them currently have stale chart facts. Null for real portfolios. Optional and null-safe: consumers must treat a missing field as null (mid-deploy responses from an older wallets may omit it). */
+            derivedFrom?: components["schemas"]["RecalcStatusDerivedFrom"] | null;
+        };
+        RecalcStatusDerivedFrom: {
+            members: number;
+            staleMembers: number;
         };
         RecalcStatusBackfill: {
             /** @enum {string} */
