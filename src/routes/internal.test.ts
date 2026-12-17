@@ -635,3 +635,77 @@ describe("GET /internal/recalc-status (pfire-docs #312)", () => {
     expect(res.status).toBe(200)
   })
 })
+
+/**
+ * pfire-docs #313 — the admin-triggered force recompute. Same core as the
+ * user-facing POST /portfolios/:id/recompute (covered by recompute.test.ts);
+ * this suite covers the internal surface: no ownership check, uuid validation,
+ * "queued" response, both modes.
+ */
+describe("POST /internal/recompute/:portfolioId (pfire-docs #313)", () => {
+  // §63.10 — the pass is a NON-USER caller: resolveServiceToken() throws when
+  // the shared secret is unset, and the route must fail fast rather than queue
+  // a pass that cannot price.
+  beforeEach(() => {
+    process.env.INSTRUMENTS_SERVICE_TOKEN = "test-service-token"
+  })
+  afterEach(() => {
+    // The pass is fire-and-forget through the serialized runner; clear any
+    // slot it still holds so later suites start clean.
+    __resetRecalcQueueForTests()
+    delete process.env.INSTRUMENTS_SERVICE_TOKEN
+  })
+
+  function recompute(h: Harness, portfolioId: string, query = "") {
+    return h.app.request(`/internal/recompute/${portfolioId}${query}`, {
+      method: "POST",
+      headers: { ...h.headers, "content-type": "application/json" },
+    })
+  }
+
+  it("404s an unknown portfolio", async () => {
+    const h = await boot()
+    const res = await recompute(h, crypto.randomUUID())
+    expect(res.status).toBe(404)
+  })
+
+  it("422s a non-uuid id before touching the database", async () => {
+    const h = await boot()
+    const res = await h.app.request("/internal/recompute/not-a-uuid", {
+      method: "POST",
+      headers: { ...h.headers },
+    })
+    expect(res.status).toBe(422)
+  })
+
+  it("answers pending for the full (default) mode — the response means queued, not done", async () => {
+    const h = await boot()
+    const { portfolioId } = await seedPortfolio(h)
+    const res = await recompute(h, portfolioId)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ backfillStatus: "pending" })
+  })
+
+  it("accepts mode=upsert (the additive pass)", async () => {
+    const h = await boot()
+    const { portfolioId } = await seedPortfolio(h)
+    const res = await recompute(h, portfolioId, "?mode=upsert")
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ backfillStatus: "pending" })
+  })
+
+  it("needs no JWT (internal network only)", async () => {
+    const h = await boot()
+    const { portfolioId } = await seedPortfolio(h)
+    const res = await h.app.request(`/internal/recompute/${portfolioId}`, { method: "POST" })
+    expect(res.status).toBe(200)
+  })
+
+  it("fails fast without INSTRUMENTS_SERVICE_TOKEN — a pass that cannot price is never queued (§63.10)", async () => {
+    const h = await boot()
+    const { portfolioId } = await seedPortfolio(h)
+    delete process.env.INSTRUMENTS_SERVICE_TOKEN
+    const res = await recompute(h, portfolioId)
+    expect(res.status).toBe(500)
+  })
+})

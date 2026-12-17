@@ -21,10 +21,13 @@ import {
 import { positionInPortfolio } from "../db/position-membership.js"
 import { recalcQueueSnapshot } from "../services/backfill-runner.js"
 import { gracePendingPortfolios } from "../services/recalc-queue.js"
+import { queueRecomputePass } from "../services/recompute-pass.js"
+import { resolveServiceToken } from "../services/instruments-fx.js"
 import type { components } from "../generated/api-types"
 
 type ApplySplitResponse = components["schemas"]["ApplySplitResponse"]
 type RecalcStatus = components["schemas"]["RecalcStatus"]
+type BackfillRecomputeResponse = components["schemas"]["BackfillRecomputeResponse"]
 
 const round2 = (n: number) => Math.round(n * 100) / 100
 const round8 = (n: number) => Math.round(n * 1e8) / 1e8
@@ -290,6 +293,50 @@ export function createInternalRoutes(db?: DB) {
       return c.json(status satisfies RecalcStatus)
     } catch (err) {
       console.error("[internal] recalc-status", err)
+      return c.json({ message: "Internal error" }, 500)
+    }
+  })
+
+  /**
+   * pfire-docs #313 — force a recalculation pass for one portfolio, triggered
+   * from the admin Recalculation panel through the admin proxy. Same core as
+   * the user-facing POST /portfolios/:id/recompute (services/recompute-pass.ts):
+   * FULL delete+rebuild by default, `?mode=upsert` for the additive pass.
+   *
+   * No ownership check — the caller is the admin proxy behind a JWT +
+   * `portfoliost_admin` gate (same trust model as /internal/apply-split); the
+   * user route's ownership check would reject every portfolio the admin acts
+   * on. The response means "queued", not "done": the pass runs through the
+   * serialized runner and GET /internal/recalc-status shows the drain.
+   *
+   * §63.10 — the pass runs detached from the request and the admin proxy does
+   * not forward the caller's JWT, so this is a NON-USER caller exactly like
+   * the snapshots-sync sweep: it authenticates to instruments with the
+   * INSTRUMENTS_SERVICE_TOKEN shared secret (resolveServiceToken fails fast
+   * when unset). An empty credential would make every price-bars call 401 —
+   * the pass aborts (and in FULL mode it would abort AFTER the delete), so
+   * there is no "just pass an empty token" here.
+   */
+  routes.post("/recompute/:portfolioId", async (c) => {
+    const portfolioId = c.req.param("portfolioId")
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(portfolioId)) {
+      return c.json({ message: "ValidationError", detail: "portfolioId must be a uuid" }, 422)
+    }
+    const database = getDbInstance()
+    try {
+      const [pf] = await database
+        .select({ id: portfolios.id, isVirtual: portfolios.isVirtual })
+        .from(portfolios)
+        .where(eq(portfolios.id, portfolioId))
+        .limit(1)
+      if (!pf) return c.json({ message: "NotFound", detail: "portfolio not found" }, 404)
+
+      const token = resolveServiceToken()
+      const mode = c.req.query("mode") === "upsert" ? "upsert" : "full"
+      queueRecomputePass(database, portfolioId, token, mode, pf.isVirtual)
+      return c.json({ backfillStatus: "pending" } satisfies BackfillRecomputeResponse)
+    } catch (err) {
+      console.error("[internal] recompute", err)
       return c.json({ message: "Internal error" }, 500)
     }
   })

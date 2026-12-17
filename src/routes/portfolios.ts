@@ -18,10 +18,10 @@ import { preferredBaseCurrency } from "../services/preferences.js"
 import { dominantPriceSource, oldestPriceAsOf, splitPortfolioValue } from "../services/valuation.js"
 import { getPortfolioNews } from "../services/portfolioNews.js"
 import { getPortfolioCalendar } from "../services/portfolioCalendar.js"
-import { getBackfillStatus, getGapSymbols, buildBenchmarkSeries, forcePortfolioRecalc, hasBackfillableHistory, markBackfillPending, recalcPortfolioSeries } from "../services/backfill.js"
+import { getBackfillStatus, getGapSymbols, buildBenchmarkSeries, hasBackfillableHistory, markBackfillPending, recalcPortfolioSeries } from "../services/backfill.js"
 import { enqueueBackfill } from "../services/backfill-runner.js"
-import { recomputeChartingForPortfolio, refreshChartingFacts } from "../services/charting/invalidation.js"
-import { cashBalances, dailyExternalFlows, externalCashInvested, toDateStr } from "../services/cashLedger.js"
+import { queueRecomputePass } from "../services/recompute-pass.js"
+import { cashBalances, dailyExternalFlows, externalCashInvested } from "../services/cashLedger.js"
 import { debugEnabled, debugLog } from "../services/debug.js"
 import { buildPortfolioCash } from "./portfolio-cash.js"
 import {
@@ -1557,54 +1557,14 @@ async function resolveAggregateBase(
       .where(and(eq(portfolios.id, id), eq(portfolios.userId, identity.id)))
       .limit(1)
     if (!pf) return c.json({ error: "NotFound", message: "Portfolio not found" }, 404)
-    // Two modes (2026-09-27) over one shared core (computeSnapshotBatch):
-    // default = FULL delete+rebuild (manual recompute after data fixes — no
-    // stale rows can survive); ?mode=upsert = ADDITIVE (upsert computed days,
-    // never delete) — what the scheduled refresh job uses, so a mid-day pass
-    // that fails can't erase a day it didn't recomputed.
-    //
-    // §76.5 — the additive mode used to call `runBackfillRecent`, which was
-    // WRONG for a user-facing "refresh now" and §76.5's check caught it: pressing
-    // the button issued the POST, the UI went through its states, and nothing in
-    // the database moved. `runBackfillRecent` re-values the series from prices
-    // ALREADY STORED on the positions — it never calls instruments. So the button
-    // re-derived yesterday's numbers and called it fresh. The force mode it
-    // replaced happened to fetch quotes (its tail runs `refreshQuotesUnlocked`),
-    // so moving the control to upsert silently removed the pricing it had.
-    //
-    // `recalcPortfolioSeries` is the same additive pass WITH the pricing tail —
-    // the one the mutation queue uses since §76.3 — so "refresh now" prices and
-    // then re-values, which is precisely what `snapshots-sync` does for the fleet
-    // (refreshQuotes, then the additive backfill). It must be called INSIDE
-    // `enqueueBackfill` because it takes the abort signal and does not enqueue
-    // itself; nesting an enqueue behind the pass awaiting it would self-deadlock
-    // (the reason `refreshQuotesUnlocked` exists as a separate export).
-    // Charting facts are rebuilt on the same explicit recompute, but chained
-    // BEHIND the snapshot pass: both fan out to the price provider, and the
-    // serialized runner is what keeps that to one pass at a time. Full mode
-    // restates every day at a fresh generation (manual fix after bad data);
-    // upsert mode re-prices the published tail in place. Virtual portfolios are
-    // label views over real accounts and own no facts, so they are skipped.
+    // Two modes (2026-09-27) over one shared core — the mode semantics, the
+    // §76.5 self-deadlock lesson (upsert must run INSIDE enqueueBackfill) and
+    // the portfoliost#136 charting-through-today chain all live in
+    // `services/recompute-pass.ts`, which the internal admin route shares
+    // (pfire-docs #313). One implementation, two front doors.
     const token = c.req.header("Authorization") ?? ""
-    if (c.req.query("mode") === "upsert") {
-      void enqueueBackfill(id, (signal) => recalcPortfolioSeries(database, id, token, new Date(), signal))
-        .then(() => (pf.isVirtual ? undefined : refreshChartingFacts(database, id, token)))
-        .catch(() => undefined)
-    } else {
-      void forcePortfolioRecalc(database, id, token)
-        // Charting facts are restated through TODAY, not the backfill's default
-        // yesterday. A full recompute publishes a fresh generation and prunes
-        // older ones; stopping at yesterday would drop the today rows the
-        // scheduled pass had already published (portfoliost#136: a full recompute
-        // on 2026-11-20 removed 2026-11-20 for two accounts and the All-scope
-        // chart showed a ~328k one-day drop).
-        .then(() =>
-          pf.isVirtual
-            ? undefined
-            : recomputeChartingForPortfolio(database, id, token, { now: new Date(), to: toDateStr(new Date()) ?? undefined }),
-        )
-        .catch(() => undefined)
-    }
+    const mode = c.req.query("mode") === "upsert" ? "upsert" : "full"
+    queueRecomputePass(database, id, token, mode, pf.isVirtual)
     return c.json({ backfillStatus: "pending" } satisfies components["schemas"]["BackfillRecomputeResponse"])
   })
 

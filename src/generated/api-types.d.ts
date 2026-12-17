@@ -2521,6 +2521,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/internal/recompute/{portfolioId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["portfolioId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Force a recalculation pass for one portfolio (admin-triggered)
+         * @description No auth — reachable only inside the cluster; the admin proxy (JWT + portfoliost_admin gated) is the caller, so the ownership check the user-facing POST /portfolios/{id}/recompute performs is deliberately absent here. Same core as that route: default mode is the FULL delete+rebuild with the charting restatement chained behind it; mode=upsert is the additive re-value with the pricing tail. Enqueues through the serialized runner — the response means "queued", not "done"; watch GET /internal/recalc-status for the drain. Virtual portfolios are allowed (they own no chart facts; the chain skips them), matching the user route.
+         */
+        post: operations["internalRecomputePortfolio"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -9463,6 +9485,49 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RecalcStatus"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    internalRecomputePortfolio: {
+        parameters: {
+            query?: {
+                /** @description "upsert" for the additive pass; absent (or anything else) runs the destructive full delete+rebuild. */
+                mode?: "upsert";
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["portfolioId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recompute enqueued */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackfillRecomputeResponse"];
+                };
+            };
+            /** @description Portfolio not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description Internal error */
