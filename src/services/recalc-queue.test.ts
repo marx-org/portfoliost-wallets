@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { makeHarness } from "../routes/test-utils.js"
-import { portfolios } from "../db/schema.js"
+import { makeHarness, insertPosition } from "../routes/test-utils.js"
+import { portfolios, labels, positionLabels, positionPortfolios, chartProjectionState } from "../db/schema.js"
+import { virtualPortfoliosSharingPositions } from "../db/position-membership.js"
 import { recalcPortfolioSeries } from "./backfill.js"
 import {
   notifyTransactionsChanged,
+  gracePendingPortfolios,
   __resetRecalcQueueForTests,
   boundedGraceMs,
   MAX_GRACE_MS,
@@ -204,5 +206,140 @@ describe("recalc-queue (background recalc on transaction changes)", () => {
       expect(observed[i + 1]).toMatch(/^end:/)
       expect(observed[i].slice(6)).toBe(observed[i + 1].slice(4))
     }
+  })
+})
+
+// ── pfire-docs #314 — member mutations cascade to consolidated portfolios ───
+//
+// Virtual portfolios are label views over member positions. Before #314 a
+// mutation on a real portfolio recomputed only that portfolio: the virtuals'
+// stored snapshots/current_value lagged until the daily pass (prod evidence:
+// the 2026-12-16 re-import drain recomputed 10 real portfolios while the five
+// V: rows kept their 12:04Z state). The cascade arms the sharing virtuals
+// through the same coalescing grace + serialized runner.
+
+describe("#314 — member mutations cascade to consolidated (virtual) portfolios", () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    __resetRecalcQueueForTests()
+    vi.useRealTimers()
+    mockedRecalc.mockReset()
+  })
+
+  /**
+   * Seed: real P (position X) and real Q (position Y); label L1 on X, L2 on Y;
+   * virtual V1 over L1 and V2 over L2; virtual V3 with an explicit
+   * position_portfolios membership on X (the second membership branch).
+   */
+  async function seed314(db: Awaited<ReturnType<typeof makeHarness>>["db"], userId: string) {
+    const P = await seedPortfolio(db, userId, "Real P")
+    const Q = await seedPortfolio(db, userId, "Real Q")
+    const X = await insertPosition(db, {
+      userId,
+      portfolioId: P.id,
+      symbol: "AAPL",
+      quantity: "10",
+      averageCostBasis: "100",
+      instrumentCurrency: "USD",
+      assetType: "STOCK",
+    })
+    const Y = await insertPosition(db, {
+      userId,
+      portfolioId: Q.id,
+      symbol: "MSFT",
+      quantity: "5",
+      averageCostBasis: "200",
+      instrumentCurrency: "USD",
+      assetType: "STOCK",
+    })
+    const [l1] = await db.insert(labels).values({ userId, name: "L1-314", color: "#111111" }).returning()
+    const [l2] = await db.insert(labels).values({ userId, name: "L2-314", color: "#222222" }).returning()
+    await db
+      .insert(positionLabels)
+      .values([
+        { positionId: X.id, labelId: l1.id },
+        { positionId: Y.id, labelId: l2.id },
+      ])
+    const [V1] = await db
+      .insert(portfolios)
+      .values({ userId, name: "V: L1", baseCurrency: "USD", isVirtual: true, labelId: l1.id })
+      .returning()
+    const [V2] = await db
+      .insert(portfolios)
+      .values({ userId, name: "V: L2", baseCurrency: "USD", isVirtual: true, labelId: l2.id })
+      .returning()
+    const [V3] = await db
+      .insert(portfolios)
+      .values({ userId, name: "V: member", baseCurrency: "USD", isVirtual: true })
+      .returning()
+    await db.insert(positionPortfolios).values({ positionId: X.id, portfolioId: V3.id })
+    return { P, Q, X, Y, V1, V2, V3 }
+  }
+
+  it("the membership query finds label- AND membership-based virtuals, never unrelated ones", async () => {
+    const { db, user } = await makeHarness("queue-user-314a")
+    const s = await seed314(db, user.id)
+
+    const found = await virtualPortfoliosSharingPositions(db, s.P.id)
+    expect(found.sort()).toEqual([s.V1.id, s.V3.id].sort())
+
+    // From Q's side only V2 (label L2 over Y) is affected.
+    const fromQ = await virtualPortfoliosSharingPositions(db, s.Q.id)
+    expect(fromQ).toEqual([s.V2.id])
+  })
+
+  it("a mutation on the real portfolio queues the sharing virtuals alongside it — and only them", async () => {
+    const { db, user } = await makeHarness("queue-user-314b")
+    const s = await seed314(db, user.id)
+    mockedRecalc.mockResolvedValue(undefined)
+
+    notifyTransactionsChanged(db, s.P.id, "Bearer test")
+    // Flush the async cascade (the membership query) before asserting the armed set.
+    await vi.advanceTimersByTimeAsync(0)
+
+    const grace = gracePendingPortfolios()
+    expect(grace).toContain(s.P.id)
+    expect(grace).toContain(s.V1.id)
+    expect(grace).toContain(s.V3.id)
+    expect(grace).not.toContain(s.V2.id)
+
+    await vi.advanceTimersByTimeAsync(3000)
+    const ranIds = mockedRecalc.mock.calls.map((c) => c[1]).sort()
+    expect(ranIds).toEqual([s.P.id, s.V1.id, s.V3.id].sort())
+  })
+
+  it("cascaded virtuals are armed WITHOUT charting bookkeeping (facts are out of their scope)", async () => {
+    const { db, user } = await makeHarness("queue-user-314c")
+    const s = await seed314(db, user.id)
+    mockedRecalc.mockResolvedValue(undefined)
+
+    notifyTransactionsChanged(db, s.P.id, "Bearer test")
+    // Let everything settle: cascade, markChartingDirty, grace, enqueued passes.
+    await vi.advanceTimersByTimeAsync(3000)
+
+    const rows = await db.select().from(chartProjectionState)
+    const marked = rows.map((r) => r.portfolioId)
+    expect(marked).toContain(s.P.id)
+    expect(marked).not.toContain(s.V1.id)
+    expect(marked).not.toContain(s.V3.id)
+  })
+
+  it("a burst across several real portfolios coalesces to one pass per virtual", async () => {
+    const { db, user } = await makeHarness("queue-user-314d")
+    const s = await seed314(db, user.id)
+    mockedRecalc.mockResolvedValue(undefined)
+
+    // P and Q mutate in a burst; V3 shares X with P only, V1/V2 follow their labels.
+    notifyTransactionsChanged(db, s.P.id, "Bearer test")
+    notifyTransactionsChanged(db, s.Q.id, "Bearer test")
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(3000)
+
+    const ranIds = mockedRecalc.mock.calls.map((c) => c[1])
+    // Exactly one pass per portfolio — no duplicate from the double cascade.
+    expect(new Set(ranIds).size).toBe(ranIds.length)
+    expect(ranIds.sort()).toEqual([s.P.id, s.Q.id, s.V1.id, s.V2.id, s.V3.id].sort())
   })
 })
