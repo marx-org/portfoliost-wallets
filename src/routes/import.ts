@@ -1430,15 +1430,22 @@ async function insertImportPortfolioTx(
     })
     .returning()
 
-  // §55.1: additive label joins — set the entity's join rows to the
-  // requested id set within the row transaction. Wipe (§23.5) deletes the
-  // entities and the FK cascade cleans the joins, so replace semantics are
-  // idempotent across re-imports.
+  // §55.1: additive label joins — add the requested label ids to the position
+  // within the row transaction. ADDITIVE, never replace (#171): the payload
+  // carries the instrument's catalog labels, which is the subset the source
+  // asserts — not the position's full label set — so replacing would silently
+  // erase labels a user assigned by hand (a new row on an existing symbol used
+  // to wipe them). Removal happens only through the set-labels endpoint
+  // (D67 replace — the caller sends the full explicit set) or a wipe (§23.5:
+  // positions are deleted and the FK cascade cleans the joins). The PK
+  // (position_id, label_id) keeps repeated application idempotent: rows
+  // already present are deduped upstream, and distinct rows asserting the same
+  // label converge on one join row.
   if (positionId && positionLabelIds.length > 0) {
-    await tx.delete(positionLabels).where(eq(positionLabels.positionId, positionId))
     await tx
       .insert(positionLabels)
       .values(positionLabelIds.map((labelId) => ({ positionId, labelId })))
+      .onConflictDoNothing()
   }
   if (transactionLabelIds.length > 0 && inserted) {
     await tx

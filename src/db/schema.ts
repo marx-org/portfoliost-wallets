@@ -697,9 +697,11 @@ export const labels = portfoliosSchema.table(
 )
 
 /**
- * Many-to-many join: label to position (D65). Written with replace semantics
- * (D67/D68): the full label set for a position is cleared and re-inserted in one
- * transaction. Rows cascade on position or label delete.
+ * Many-to-many join: label to position (D65). Two writers, two semantics: the
+ * set-labels endpoint replaces (D67/D68 — the caller submits the full explicit
+ * label set), while the sheet import ADDS (ON CONFLICT DO NOTHING — the import
+ * payload is only the instrument's catalog labels, so it must never erase
+ * manually assigned labels; #171). Rows cascade on position or label delete.
  */
 export const positionLabels = portfoliosSchema.table(
   "position_labels",
