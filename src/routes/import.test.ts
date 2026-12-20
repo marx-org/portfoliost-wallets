@@ -1377,6 +1377,71 @@ describe("import labels + dividend tax convention (§55.2)", () => {
     expect(tLabels[0].labelId).toBe(ownsap.id)
   })
 
+  // #171 — incremental import must not erase manually assigned labels. A new
+  // row landing on an existing position used to REPLACE the position's whole
+  // label set with the payload's catalog labels, silently dropping anything a
+  // user had attached by hand.
+  it("a new BUY onto a labelled position keeps manual labels and adds catalog labels (#171)", async () => {
+    const h = await boot()
+    const { portfolioId } = await seedPortfolio(h)
+    await bootstrapLabels(h, ["Dividend", "Manual"])
+
+    const first = await postTransactions(h, [
+      buyRow(portfolioId, { instrumentSymbol: "SAP", positionLabels: ["Dividend"] }),
+    ])
+    expect((await first.json()).errors).toEqual([])
+
+    const [pos] = await h.db.select().from(positions).where(positionInPortfolio(portfolioId))
+    const [manual] = await h.db.select().from(labels).where(eq(labels.name, "Manual"))
+    // The manual label, exactly as POST /api/positions/:id/labels leaves it.
+    await h.db.insert(positionLabels).values({ positionId: pos.id, labelId: manual.id })
+
+    // A SECOND, new row for the same symbol — the incremental path that used
+    // to wipe Manual.
+    const second = await postTransactions(h, [
+      buyRow(portfolioId, {
+        instrumentSymbol: "SAP",
+        executedAt: "2024-02-15T10:00:00.000Z",
+        positionLabels: ["Dividend"],
+      }),
+    ])
+    expect((await second.json()).errors).toEqual([])
+
+    const rows = await h.db
+      .select({ labelId: positionLabels.labelId })
+      .from(positionLabels)
+      .where(eq(positionLabels.positionId, pos.id))
+    const [cat] = await h.db.select().from(labels).where(eq(labels.name, "Dividend"))
+    // Manual survives, the catalog label is present exactly once (the PK
+    // converges the repeat assertion on one join row).
+    expect(rows.map((r) => r.labelId).sort()).toEqual([manual.id, cat.id].sort())
+  })
+
+  it("a DIVIDEND onto an open position keeps manual labels (#171)", async () => {
+    const h = await boot()
+    const { portfolioId } = await seedPortfolio(h)
+    await bootstrapLabels(h, ["Dividend", "Manual"])
+
+    // Open the position WITHOUT labels, then tag it manually.
+    const first = await postTransactions(h, [buyRow(portfolioId, { instrumentSymbol: "SAP" })])
+    expect((await first.json()).errors).toEqual([])
+    const [pos] = await h.db.select().from(positions).where(positionInPortfolio(portfolioId))
+    const [manual] = await h.db.select().from(labels).where(eq(labels.name, "Manual"))
+    await h.db.insert(positionLabels).values({ positionId: pos.id, labelId: manual.id })
+
+    // The dividend row carries a catalog label; the open-lot lookup gives it a
+    // home — and the replace used to clear Manual on the way.
+    const res = await postTransactions(h, [divRow(portfolioId, { positionLabels: ["Dividend"] })])
+    expect((await res.json()).errors).toEqual([])
+
+    const rows = await h.db
+      .select({ labelId: positionLabels.labelId })
+      .from(positionLabels)
+      .where(eq(positionLabels.positionId, pos.id))
+    const [cat] = await h.db.select().from(labels).where(eq(labels.name, "Dividend"))
+    expect(rows.map((r) => r.labelId).sort()).toEqual([manual.id, cat.id].sort())
+  })
+
   it("unknown label name fails only that row with label_not_found", async () => {
     const h = await boot()
     const { portfolioId } = await seedPortfolio(h)

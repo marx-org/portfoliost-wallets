@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm"
 import { makeHarness, type Harness } from "./test-utils.js"
 import { Hono } from "hono"
 import { createImportRoutes } from "./import.js"
-import { portfolioTransactions, positions, portfolios } from "../db/schema.js"
+import { portfolioTransactions, positions, portfolios, labels, positionLabels } from "../db/schema.js"
 import { positionInPortfolio } from "../db/position-membership.js"
 import { __resetBackfillRunnerForTests } from "../services/backfill-runner.js"
 
@@ -416,5 +416,53 @@ describe("a SELL after the transfer books its realised P/L on the receiving side
     const { portfolioCashTransactions } = await import("../db/schema.js")
     const cash = await h.db.select().from(portfolioCashTransactions)
     expect(cash).toHaveLength(0)
+  })
+
+  // #171 — the transfer legs used to REPLACE the source position's label set
+  // with the payload's catalog labels, erasing manual labels. Additive now.
+  it("TRANSFER_OUT keeps the source position's manual labels (#171)", async () => {
+    const h = await boot()
+    const from = await seedPortfolio(h, "Equate+")
+    const to = await seedPortfolio(h, "IBKR")
+    await h.app.request("/api/import/labels/bootstrap", {
+      method: "POST",
+      headers: { ...h.headers, "content-type": "application/json" },
+      body: JSON.stringify({ externalSource: "google-sheets:transakcje", labels: ["Dividend", "Manual"] }),
+    })
+
+    await post(h, [buy(from, "Equate+", "b1", "2026-01-01T12:00:00Z", 5, 10)])
+    const pos = await positionFor(h, from)
+    const [manual] = await h.db.select().from(labels).where(eq(labels.name, "Manual"))
+    // The manual label, exactly as POST /api/positions/:id/labels leaves it.
+    await h.db.insert(positionLabels).values({ positionId: pos.id, labelId: manual.id })
+
+    // The transfer row carries a catalog label for the source position.
+    const res = await post(h, [
+      {
+        externalId: "t-1",
+        portfolioName: "Equate+",
+        executedAt: "2026-02-01T12:00:00Z",
+        portfolioTx: {
+          portfolioId: from,
+          type: "TRANSFER_OUT",
+          toPortfolioName: "IBKR",
+          instrumentSymbol: "AAPL",
+          assetType: "STOCK",
+          quantity: 2,
+          currency: "USD",
+          executedAt: "2026-02-01T12:00:00Z",
+          positionLabels: ["Dividend"],
+        },
+      },
+    ])
+    expect((await body(res)).errors ?? []).toEqual([])
+
+    const rows = await h.db
+      .select({ labelId: positionLabels.labelId })
+      .from(positionLabels)
+      .where(eq(positionLabels.positionId, pos.id))
+    const [cat] = await h.db.select().from(labels).where(eq(labels.name, "Dividend"))
+    // Manual survives next to the catalog label.
+    expect(rows.map((r) => r.labelId).sort()).toEqual([manual.id, cat.id].sort())
   })
 })

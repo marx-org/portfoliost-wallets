@@ -285,11 +285,14 @@ export async function buildTransferLegs(tx: DB, input: TransferLegInput) {
       .where(eq(portfolioTransactions.id, inRow.id))
   }
 
+  // Additive, like the import path (#171): the payload is the instrument's
+  // catalog labels, not the source position's full label set, so it must not
+  // erase labels a user assigned by hand. The PK keeps it idempotent.
   if (positionLabelIds.length > 0 && sourcePositionId) {
-    await tx.delete(positionLabels).where(eq(positionLabels.positionId, sourcePositionId))
     await tx
       .insert(positionLabels)
       .values(positionLabelIds.map((labelId) => ({ positionId: sourcePositionId, labelId })))
+      .onConflictDoNothing()
   }
 
   return {
