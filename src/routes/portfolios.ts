@@ -2045,14 +2045,16 @@ async function resolveAggregateBase(
       .from(valueSnapshots)
       .where(eq(valueSnapshots.portfolioId, id))
     if (pf.isVirtual && virtualSnapshotCount.count < 2) {
+      // Fewer than two snapshots: nothing to measure. Null, not 0 — the
+      // schema is fully nullable (#73) and 0 would read as "zero risk".
       return c.json({
-        sharpeRatio: 0,
-        sortinoRatio: 0,
-        calmarRatio: 0,
-        volatility: 0,
-        maxDrawdown: 0,
-        winRate: 0,
-        periodReturnPercent: 0,
+        sharpeRatio: null,
+        sortinoRatio: null,
+        calmarRatio: null,
+        volatility: null,
+        maxDrawdown: null,
+        winRate: null,
+        periodReturnPercent: null,
         annualizedReturn: null,
         annualizedReturnWithheldReason: "insufficient_history",
         moneyWeightedReturn: null,
@@ -2091,18 +2093,19 @@ async function resolveAggregateBase(
     if (capitalStart < 0) {
       // Nothing was ever invested: no rate can be computed, so every one of
       // them is withheld with the reason the SPA already renders as "nothing
-      // invested yet". The contract declares the dispersion fields as
-      // non-nullable, so the honest zero here is "no measured dispersion".
+      // invested yet". The contract marks the whole schema nullable (#73):
+      // null means "not measured" and the withheld reason carries why — a
+      // fabricated 0 would read as "this portfolio has zero risk".
       // A window with no rows at all is out of data, not out of capital.
       const reason = rows.length === 0 ? "insufficient_history" : "no_capital"
       return c.json({
-        sharpeRatio: 0,
-        sortinoRatio: 0,
-        calmarRatio: 0,
-        volatility: 0,
-        maxDrawdown: 0,
-        winRate: 0,
-        periodReturnPercent: 0,
+        sharpeRatio: null,
+        sortinoRatio: null,
+        calmarRatio: null,
+        volatility: null,
+        maxDrawdown: null,
+        winRate: null,
+        periodReturnPercent: null,
         annualizedReturn: null,
         annualizedReturnWithheldReason: reason,
         moneyWeightedReturn: null,
