@@ -4414,15 +4414,16 @@ export interface components {
             concentrationRisks?: Record<string, never>[];
             correlationMatrix?: number[][];
         };
+        /** @description Risk metrics for one window. A null field means "not measured" — the window has no capital (`no_capital`) or too little history (`insufficient_history`) — never a real zero. The *WithheldReason fields carry the reason; consumers must not read null as 0. */
         PortfolioRiskMetrics: {
-            sharpeRatio?: number;
-            sortinoRatio?: number;
-            calmarRatio?: number;
-            volatility?: number;
-            maxDrawdown?: number;
-            winRate?: number;
+            sharpeRatio?: number | null;
+            sortinoRatio?: number | null;
+            calmarRatio?: number | null;
+            volatility?: number | null;
+            maxDrawdown?: number | null;
+            winRate?: number | null;
             moneyWeightedReturn?: number | null;
-            periodReturnPercent?: number;
+            periodReturnPercent?: number | null;
             annualizedReturn?: number | null;
             annualizedReturnWithheldReason?: string | null;
             moneyWeightedReturnWithheldReason?: string | null;

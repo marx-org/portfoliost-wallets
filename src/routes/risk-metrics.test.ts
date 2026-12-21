@@ -67,7 +67,7 @@ describe("GET /:id/risk-metrics", () => {
     expect(res.status).toBe(401)
   })
 
-  it("returns zeros/null for portfolio with no snapshots", async () => {
+  it("returns null metrics for portfolio with no snapshots", async () => {
     const { db, user, headers } = await makeHarness("rm-empty")
     const a = app(db)
     const pf = await seedPortfolio(db, user.id)
@@ -75,12 +75,39 @@ describe("GET /:id/risk-metrics", () => {
     const res = await a.request(`/api/portfolios/${pf.id}/risk-metrics`, { headers })
     expect(res.status).toBe(200)
     const body = await res.json()
-    expect(body.sharpeRatio).toBe(0)
-    expect(body.maxDrawdown).toBe(0)
-    expect(body.volatility).toBe(0)
-    expect(body.winRate).toBe(0)
+    // #73 — an unmeasurable window reports null ("not measured"), never a
+    // fabricated 0 that would read as "this portfolio has zero risk".
+    expect(body.sharpeRatio).toBeNull()
+    expect(body.sortinoRatio).toBeNull()
+    expect(body.calmarRatio).toBeNull()
+    expect(body.volatility).toBeNull()
+    expect(body.maxDrawdown).toBeNull()
+    expect(body.winRate).toBeNull()
+    expect(body.periodReturnPercent).toBeNull()
     expect(body.annualizedReturn).toBeNull()
     expect(body.annualizedReturnWithheldReason).toBe("insufficient_history")
+    expect(body.moneyWeightedReturn).toBeNull()
+    expect(body.moneyWeightedReturnWithheldReason).toBe("insufficient_history")
+  })
+
+  it("returns null metrics for a virtual portfolio with fewer than two snapshots", async () => {
+    const { db, user, headers } = await makeHarness("rm-virtual-thin")
+    const a = app(db)
+    const [pf] = await db
+      .insert(portfolios)
+      .values({ userId: user.id, name: "V: thin", baseCurrency: "USD", isVirtual: true })
+      .returning()
+
+    const res = await a.request(`/api/portfolios/${pf.id}/risk-metrics`, { headers })
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.sharpeRatio).toBeNull()
+    expect(body.volatility).toBeNull()
+    expect(body.maxDrawdown).toBeNull()
+    expect(body.winRate).toBeNull()
+    expect(body.periodReturnPercent).toBeNull()
+    expect(body.annualizedReturnWithheldReason).toBe("insufficient_history")
+    expect(body.moneyWeightedReturnWithheldReason).toBe("insufficient_history")
   })
 
   it("returns positive sharpe/sortino and winRate=100 for a rising series", async () => {
@@ -205,10 +232,14 @@ describe("GET /:id/risk-metrics", () => {
     expect(body.moneyWeightedReturnWithheldReason).toBe("no_capital")
     expect(body.annualizedReturn).toBeNull()
     expect(body.annualizedReturnWithheldReason).toBe("no_capital")
-    expect(body.periodReturnPercent).toBe(0)
-    // No measured dispersion on a series that claims no return.
-    expect(body.volatility).toBe(0)
-    expect(body.maxDrawdown).toBe(0)
+    // #73 — every unmeasurable field is null, never a fabricated 0.
+    expect(body.sharpeRatio).toBeNull()
+    expect(body.sortinoRatio).toBeNull()
+    expect(body.calmarRatio).toBeNull()
+    expect(body.volatility).toBeNull()
+    expect(body.maxDrawdown).toBeNull()
+    expect(body.winRate).toBeNull()
+    expect(body.periodReturnPercent).toBeNull()
   })
 
   it("returns null moneyWeightedReturn when no snapshots exist", async () => {
@@ -226,8 +257,10 @@ describe("GET /:id/risk-metrics", () => {
     const { db, user, headers } = await makeHarness("rm-timeframe")
     const a = app(db)
     const pf = await seedPortfolio(db, user.id)
-    // Seed 252 snapshots (ALL) and compare ALL vs 1M
-    await seedLinearSnapshots(db, pf.id, 252, 1000, 5)
+    // Seed 252 snapshots ENDING TODAY so both windows hold rows (a stale
+    // 2025 seed left the 1M window empty, which #73 now reports as null).
+    const start = new Date(Date.now() - 251 * 86400000).toISOString().slice(0, 10)
+    await seedLinearSnapshots(db, pf.id, 252, 1000, 5, start)
 
     const resAll = await a.request(`/api/portfolios/${pf.id}/risk-metrics?timeframe=ALL`, { headers })
     const res1M = await a.request(`/api/portfolios/${pf.id}/risk-metrics?timeframe=1M`, { headers })
