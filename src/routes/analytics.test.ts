@@ -410,6 +410,45 @@ describe("GET /:id/analytics — benchmarks (D46/D48)", () => {
     expect(b.returnPercent).toBe(0)
   })
 
+  it("mirrors a virtual portfolio from its stored net_flow when the label no longer resolves a trade (#175)", async () => {
+    // PROD `V: Portfel TT`: its snapshots carry net_flow (30 flow days, 36,453 PLN
+    // total) but the label now matches no transaction, so a mirror that re-reads
+    // member trades would still be flat. The flow map must come from the series
+    // the mirror is drawn against.
+    const { db, user, headers } = await makeHarness("abe-virtual-stored-flow")
+    const a = app(db)
+    const [label] = await db
+      .insert(labels)
+      .values({ userId: user.id, name: "TT", color: "#000000" })
+      .returning()
+    const [virtual] = await db
+      .insert(portfolios)
+      .values({ userId: user.id, name: "V: TT", baseCurrency: "PLN", isVirtual: true, labelId: label.id })
+      .returning()
+
+    const days = calendarDays("2022-03-18", "2022-03-22")
+    const net: Record<string, number> = { "2022-03-18": 206.41, "2022-03-20": 1000 }
+    for (const d of days) {
+      const funded = d >= "2022-03-20"
+      await db.insert(valueSnapshots).values({
+        portfolioId: virtual.id,
+        snapshotDate: d,
+        value: String(funded ? 1210.37 : 210.37),
+        invested: String(funded ? 1206.41 : 206.41),
+        netFlow: String(net[d] ?? 0),
+      })
+    }
+    mockPriceBars({ SPY: { dates: days, closes: days.map(() => 100) } })
+
+    const res = await a.request(`/api/portfolios/${virtual.id}/analytics?timeframe=ALL&benchmarks=SPY`, { headers })
+    const b = (await res.json()).benchmarks[0]
+    const values = b.absoluteTimeSeries.map((p: { value: number }) => p.value)
+    expect(values[0]).toBeCloseTo(210.37, 2)
+    expect(values[1]).toBeCloseTo(210.37, 2)
+    expect(values[2]).toBeCloseTo(1210.37, 2)
+    expect(values.at(-1)).toBeCloseTo(1210.37, 2)
+  })
+
   it("leaves a regular portfolio's benchmark mirror on the cash ledger (#175)", async () => {
     // The fix is virtual-only. A regular portfolio's flows are its deposits, and
     // reading them from the member trades instead would double-count, since a
