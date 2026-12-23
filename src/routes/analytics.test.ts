@@ -249,6 +249,184 @@ describe("GET /:id/analytics — benchmarks (D46/D48)", () => {
     expect(b.returnPercent).toBe(40)
   })
 
+  /**
+   * #175 — a VIRTUAL portfolio is a label view over positions another portfolio
+   * owns. It has no cash ledger (PROD `V: Spółki dywidendowe`: 0 rows in
+   * `portfolio_cash_transactions`), so the D50 mirror's flow map was empty and
+   * the overlay degenerated to `seed × priceRatio`: on the ALL window the SPY
+   * line ran 5,639.60 → 9,457.81 PLN (1.6771 = SPY 727.025/433.518) while the
+   * portfolio itself ran 5,639.60 → 318,919.77. The mirror must use the same
+   * flows the snapshots store (#151): the member trades.
+   */
+  it("mirrors a virtual portfolio's trade flows, not its empty cash ledger (#175)", async () => {
+    const { db, user, headers } = await makeHarness("abe-virtual-mirror")
+    const a = app(db)
+    const [source] = await db
+      .insert(portfolios)
+      .values({ userId: user.id, name: "Source", baseCurrency: "USD" })
+      .returning()
+    const [label] = await db
+      .insert(labels)
+      .values({ userId: user.id, name: "Dividends", color: "#000000" })
+      .returning()
+    const [virtual] = await db
+      .insert(portfolios)
+      .values({ userId: user.id, name: "V", baseCurrency: "USD", isVirtual: true, labelId: label.id })
+      .returning()
+    const position = await insertPosition(db, {
+      userId: user.id,
+      portfolioId: source.id,
+      symbol: "SPY",
+      quantity: "10",
+      averageCostBasis: "100",
+      instrumentCurrency: "USD",
+      isOpen: true,
+    })
+    await db.insert(positionLabels).values({ positionId: position.id, labelId: label.id })
+
+    const buy = (date: string, qty: number, price: number) =>
+      db.insert(portfolioTransactions).values({
+        userId: user.id,
+        portfolioId: source.id,
+        positionId: position.id,
+        type: "BUY",
+        instrumentSymbol: "SPY",
+        quantity: String(qty),
+        price: String(price),
+        currency: "USD",
+        instrumentCurrency: "USD",
+        totalAmount: String(qty * price),
+        convertedTotalAmount: String(qty * price),
+        executedAt: new Date(`${date}T12:00:00Z`),
+      })
+    await buy("2022-01-04", 10, 100) // 1,000 deployed
+    await buy("2024-01-02", 20, 100) // 2,000 more
+
+    const days = calendarDays("2022-01-04", "2024-01-05")
+    for (const d of days) {
+      const funded = d >= "2024-01-02"
+      await db.insert(valueSnapshots).values({
+        portfolioId: virtual.id,
+        snapshotDate: d,
+        value: funded ? "3000" : "1000",
+        invested: funded ? "3000" : "1000",
+        netFlow: d === "2022-01-04" ? "1000" : funded && d === "2024-01-02" ? "2000" : "0",
+      })
+    }
+    // Flat benchmark price: every movement in the mirror must come from a flow.
+    mockPriceBars({ SPY: { dates: days, closes: days.map(() => 100) } })
+
+    const res = await a.request(`/api/portfolios/${virtual.id}/analytics?timeframe=ALL&benchmarks=SPY`, { headers })
+    expect(res.status).toBe(200)
+    const b = (await res.json()).benchmarks[0]
+    const values = b.absoluteTimeSeries.map((p: { value: number }) => p.value)
+
+    expect(values[0]).toBe(1000)
+    const i = days.indexOf("2024-01-02")
+    expect(values[i - 1]).toBe(1000)
+    expect(values[i]).toBe(3000)
+    expect(values.at(-1)).toBe(3000)
+    // The shape the bug produced: seed, never topped up.
+    expect(values).not.toEqual(days.map(() => 1000))
+  })
+
+  it("treats a virtual portfolio's dividend as a dated distribution in the mirror (#175)", async () => {
+    // Same window as above plus a dividend on 2023-06-15. #151 makes a dividend
+    // a negative flow for the return engine (net_flow = BUY − SELL − DIV), and
+    // the mirror is neutral to exactly those flows, so the benchmark position
+    // shrinks by the payout rather than ignoring it.
+    const { db, user, headers } = await makeHarness("abe-virtual-dividend")
+    const a = app(db)
+    const [source] = await db
+      .insert(portfolios)
+      .values({ userId: user.id, name: "Source", baseCurrency: "USD" })
+      .returning()
+    const [label] = await db
+      .insert(labels)
+      .values({ userId: user.id, name: "Dividends", color: "#000000" })
+      .returning()
+    const [virtual] = await db
+      .insert(portfolios)
+      .values({ userId: user.id, name: "V", baseCurrency: "USD", isVirtual: true, labelId: label.id })
+      .returning()
+    const position = await insertPosition(db, {
+      userId: user.id,
+      portfolioId: source.id,
+      symbol: "SPY",
+      quantity: "10",
+      averageCostBasis: "100",
+      instrumentCurrency: "USD",
+      isOpen: true,
+    })
+    await db.insert(positionLabels).values({ positionId: position.id, labelId: label.id })
+    await db.insert(portfolioTransactions).values({
+      userId: user.id,
+      portfolioId: source.id,
+      positionId: position.id,
+      type: "BUY",
+      instrumentSymbol: "SPY",
+      quantity: "10",
+      price: "100",
+      currency: "USD",
+      instrumentCurrency: "USD",
+      totalAmount: "1000",
+      convertedTotalAmount: "1000",
+      executedAt: new Date("2022-01-04T12:00:00Z"),
+    })
+    await db.insert(portfolioTransactions).values({
+      userId: user.id,
+      portfolioId: source.id,
+      positionId: position.id,
+      type: "DIVIDEND",
+      instrumentSymbol: "SPY",
+      quantity: "10",
+      price: "20",
+      currency: "USD",
+      instrumentCurrency: "USD",
+      totalAmount: "200",
+      convertedTotalAmount: "200",
+      executedAt: new Date("2023-06-15T12:00:00Z"),
+    })
+
+    const days = calendarDays("2022-01-04", "2023-06-16")
+    for (const d of days) {
+      await db.insert(valueSnapshots).values({
+        portfolioId: virtual.id,
+        snapshotDate: d,
+        value: "1000",
+        invested: "1000",
+        netFlow: d === "2022-01-04" ? "1000" : d === "2023-06-15" ? "-200" : "0",
+      })
+    }
+    mockPriceBars({ SPY: { dates: days, closes: days.map(() => 100) } })
+
+    const res = await a.request(`/api/portfolios/${virtual.id}/analytics?timeframe=ALL&benchmarks=SPY`, { headers })
+    const b = (await res.json()).benchmarks[0]
+    const values = b.absoluteTimeSeries.map((p: { value: number }) => p.value)
+    expect(values[days.indexOf("2023-06-14")]).toBe(1000)
+    expect(values.at(-1)).toBe(800)
+    // `returnPercent` is still the market's own return: the mirror's TWR with a
+    // flat price is 0 regardless of how the flows move the position size.
+    expect(b.returnPercent).toBe(0)
+  })
+
+  it("leaves a regular portfolio's benchmark mirror on the cash ledger (#175)", async () => {
+    // The fix is virtual-only. A regular portfolio's flows are its deposits, and
+    // reading them from the member trades instead would double-count, since a
+    // BUY is funded by a DEPOSIT row that already reaches the mirror.
+    const { db, user, headers } = await makeHarness("abe-regular-mirror")
+    const a = app(db)
+    const pf = await seedPortfolio(db, user.id)
+    const days = calendarDays("2026-07-01", "2026-07-03")
+    await seedSnapshots(db, pf.id, days)
+    await seedBuy(db, user.id, pf.id, 10, 100, days[1]) // DEPOSIT 1000 + BUY 10 @100
+    mockPriceBars({ SPY: { dates: days, closes: [100, 100, 100] } })
+
+    const res = await a.request(`/api/portfolios/${pf.id}/analytics?timeframe=1Y&benchmarks=SPY`, { headers })
+    const b = (await res.json()).benchmarks[0]
+    expect(b.absoluteTimeSeries.map((p: { value: number }) => p.value)).toEqual([1000, 2000, 2000])
+  })
+
   it("drops unknown tickers and still returns portfolio series", async () => {
     const { db, user, headers } = await makeHarness("abe-unknown")
     const a = app(db)

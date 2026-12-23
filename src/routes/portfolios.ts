@@ -1807,6 +1807,20 @@ async function resolveAggregateBase(
     // portfolio's value at the day its own return series starts. Unknown tickers
     // dropped.
     let benchmarks: Array<NonNullable<components["schemas"]["PortfolioAnalytics"]["benchmarks"]>[number]> = []
+    // #151 — a virtual portfolio owns no transactions and no cash: everything it
+    // does is its member positions' trades. Read that once for the visible window
+    // and derive both the mirror's flows and `income` from it, instead of walking
+    // the same 500-odd rows twice.
+    const virtualFlows = pf.isVirtual
+      ? await virtualTradeFlows(
+          database,
+          c.req.header("Authorization") ?? null,
+          id,
+          firstRow?.snapshotDate ?? "0000-01-01",
+          lastRow?.snapshotDate ?? "9999-12-31",
+          pf.baseCurrency,
+        )
+      : null
     // #146 — the mirror starts and seeds at the capital anchor. Seeding from the
     // window's first row measured the benchmark over a stretch in which the
     // portfolio had no capital to compare against; with no capital anywhere there
@@ -1815,14 +1829,30 @@ async function resolveAggregateBase(
       const from = returnRows[0].snapshotDate
       const to = lastRow.snapshotDate
       const baseCurrency = pf.baseCurrency
-      const flows = await dailyExternalFlows(database, c.req.header("Authorization") ?? "", id, from, to, baseCurrency)
+      const authToken = c.req.header("Authorization") ?? ""
+      // #175 — a VIRTUAL portfolio has no cash ledger: it is a label view over
+      // positions another portfolio owns, so `dailyExternalFlows` (DEPOSIT /
+      // WITHDRAWAL / TRANSFER rows) is empty for it and the mirror kept only the
+      // units it was seeded with. PROD `V: Spółki dywidendowe`, ALL: the SPY
+      // overlay ran 5,639.60 → 9,457.81 PLN — exactly seed × SPY price ratio
+      // (727.025/433.518) — while the portfolio line ran to 318,919.77, so the
+      // benchmark read as a flat line at the bottom of the axis. The flows are the
+      // member trades, the same map #151 writes into the snapshots' `net_flow`, so
+      // the mirror is neutral to the identical schedule the return engine is (a
+      // dividend is a dated distribution, hence netFlow and not invested). Cut to
+      // the mirror's own window: capital deployed before the anchor is already
+      // inside `seedValue`.
+      const flows = virtualFlows
+        ? new Map(
+            [...virtualFlows.netFlow].filter(([day, v]) => v !== 0 && day >= from && day <= to),
+          )
+        : await dailyExternalFlows(database, authToken, id, from, to, baseCurrency)
       const seedValue = Number(returnRows[0].value ?? 0)
       const calcType = (["moneyWeighted", "timeWeighted", "simple"] as const).includes(
         benchmarkCalcType as "moneyWeighted" | "timeWeighted" | "simple",
       )
         ? (benchmarkCalcType as "moneyWeighted" | "timeWeighted" | "simple")
         : "timeWeighted"
-      const authToken = c.req.header("Authorization") ?? ""
       const series = await Promise.all(
         benchmarkSymbols.map((sym) =>
           buildBenchmarkSeries(sym, from, to, authToken, sym, {
@@ -1858,21 +1888,8 @@ async function resolveAggregateBase(
     // §286 — income (dividends + interest) over the window, in the portfolio base.
     // #151 — a virtual portfolio owns no transactions: its income is the dividends of
     // its member positions, converted from each owner's base at the pay date.
-    const income = pf.isVirtual
-      ? Math.round(
-          sumWindow(
-            (
-              await virtualTradeFlows(
-                database,
-                c.req.header("Authorization") ?? null,
-                id,
-                firstRow?.snapshotDate ?? "0000-01-01",
-                lastRow?.snapshotDate ?? "9999-12-31",
-                pf.baseCurrency,
-              )
-            ).income,
-          ) * 100,
-        ) / 100
+    const income = virtualFlows
+      ? Math.round(sumWindow(virtualFlows.income, firstRow?.snapshotDate, lastRow?.snapshotDate) * 100) / 100
       : sumIncome(
           await loadIncome(database, identity.id, [id], firstRow?.snapshotDate, lastRow?.snapshotDate),
           () => pf.baseCurrency,
