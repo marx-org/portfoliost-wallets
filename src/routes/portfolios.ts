@@ -1808,9 +1808,7 @@ async function resolveAggregateBase(
     // dropped.
     let benchmarks: Array<NonNullable<components["schemas"]["PortfolioAnalytics"]["benchmarks"]>[number]> = []
     // #151 — a virtual portfolio owns no transactions and no cash: everything it
-    // does is its member positions' trades. Read that once for the visible window
-    // and derive both the mirror's flows and `income` from it, instead of walking
-    // the same 500-odd rows twice.
+    // does is its member positions' trades, and its income is read from them.
     const virtualFlows = pf.isVirtual
       ? await virtualTradeFlows(
           database,
@@ -1836,15 +1834,22 @@ async function resolveAggregateBase(
       // units it was seeded with. PROD `V: Spółki dywidendowe`, ALL: the SPY
       // overlay ran 5,639.60 → 9,457.81 PLN — exactly seed × SPY price ratio
       // (727.025/433.518) — while the portfolio line ran to 318,919.77, so the
-      // benchmark read as a flat line at the bottom of the axis. The flows are the
-      // member trades, the same map #151 writes into the snapshots' `net_flow`, so
-      // the mirror is neutral to the identical schedule the return engine is (a
-      // dividend is a dated distribution, hence netFlow and not invested). Cut to
-      // the mirror's own window: capital deployed before the anchor is already
-      // inside `seedValue`.
+      // benchmark read as a flat line pinned to the axis. Shorter ranges hide it
+      // because the seed there is already large.
+      //
+      // The flow map is the `net_flow` column the window already carries: for a
+      // virtual portfolio #151 writes it from the member trades (BUY − SELL −
+      // DIVIDEND), so the mirror is neutral to precisely the schedule its own
+      // return series is neutral to, with no second query and no FX round-trips.
+      // Re-deriving it from member transactions instead is not equivalent:
+      // `V: Portfel TT` has stored flows summing to 36,453 PLN but zero
+      // transactions reachable through its label today, and a mirror built from
+      // the trades would still be flat.
       const flows = virtualFlows
         ? new Map(
-            [...virtualFlows.netFlow].filter(([day, v]) => v !== 0 && day >= from && day <= to),
+            returnRows
+              .map((r) => [r.snapshotDate, Number(r.netFlow ?? 0)] as [string, number])
+              .filter(([, v]) => v !== 0),
           )
         : await dailyExternalFlows(database, authToken, id, from, to, baseCurrency)
       const seedValue = Number(returnRows[0].value ?? 0)
