@@ -896,7 +896,8 @@ async function resolveAggregateBase(
 
     const groups = groupPositionMembershipRows(rows)
 
-    const totalsByPortfolio = await openPositionsValueByPortfolio(database, identity.id)
+    const authToken = c.req.header("Authorization") ?? ""
+    const totalsByPortfolio = await openPositionsValueByPortfolio(database, identity.id, authToken)
     const realizedByMembership = await realizedGainLossByMembership(
       database,
       identity.id,
@@ -907,7 +908,6 @@ async function resolveAggregateBase(
     // portfolio, so a row must be converted at its own portfolio's rate or its
     // `converted*` fields answer a question nobody asked.
     const bases = [...new Set(groups.map((r) => (r.baseCurrency ?? "USD").toUpperCase()))]
-    const authToken = c.req.header("Authorization") ?? ""
     const fxByBase = new Map<string, Map<string, number | null>>()
     for (const base of bases) {
       fxByBase.set(
