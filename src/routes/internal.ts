@@ -130,13 +130,19 @@ export function createInternalRoutes(db?: DB) {
         for (const [key, positionIds] of affected) {
           const [userId, portfolioId] = key.split("|")
           await restatePositions(tx, userId, portfolioId, symbol, positionIds, cumFor, allFactor)
-          await recomputeTotals(tx, userId, portfolioId)
         }
 
-        return { updatedTransactions, affectedPortfolios: affected.size }
+        return { updatedTransactions, affected }
       })
 
-      return c.json(result satisfies ApplySplitResponse)
+      // FX resolution happens after the split transaction commits; never await
+      // instruments inside an open transaction (#174).
+      for (const key of result.affected.keys()) {
+        const [userId, portfolioId] = key.split("|")
+        await recomputeTotals(database, userId, portfolioId)
+      }
+
+      return c.json({ updatedTransactions: result.updatedTransactions, affectedPortfolios: result.affected.size } satisfies ApplySplitResponse)
     } catch (err) {
       console.error("[internal] apply-split", err)
       return c.json({ message: "Internal error" }, 500)

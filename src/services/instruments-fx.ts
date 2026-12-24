@@ -128,7 +128,12 @@ async function fetchFxRate(
 ): Promise<FxRateResult | null> {
   let res: Response
   try {
-    res = await fetch(url, { headers: instrumentsAuthHeaders(authToken) })
+    const configured = Number(process.env.FX_FETCH_TIMEOUT_MS)
+    const timeoutMs = Number.isFinite(configured) && configured > 0 ? configured : 5_000
+    res = await fetch(url, {
+      headers: instrumentsAuthHeaders(authToken),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
   } catch (e) {
     throw new InstrumentsUnavailableError(null, url, e)
   }

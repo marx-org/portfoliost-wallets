@@ -9,6 +9,7 @@ import { makeHarness, priceOpenPositions } from "./test-utils.js"
 import { mockInstrumentsFx, unmockInstrumentsFx } from "../test-fx-mock.js"
 import { __resetRecalcQueueForTests } from "../services/recalc-queue.js"
 import { __resetQuoteCachesForTests } from "../services/quotes.js"
+import { clearFxCache } from "../services/instruments-fx.js"
 import { crossRate } from "@marx-org/contracts/fx"
 import {
   portfolios,
@@ -1521,6 +1522,51 @@ describe("Position CRUD (§15 D4.2–D4.8)", () => {
       // next test or hold the fork open.
       __resetRecalcQueueForTests()
       __resetQuoteCachesForTests()
+    }
+  })
+
+  it("POST /:id/transactions — stalled FX fetch does not leave a transaction open (#174)", async () => {
+    process.env.INSTRUMENTS_URL = "http://instruments:3000"
+    process.env.FX_FETCH_TIMEOUT_MS = "50"
+    __resetQuoteCachesForTests()
+    clearFxCache()
+    try {
+      const { h, a, portfolio } = await setup()
+
+      // A fetch that never settles must time out instead of pinning a pool
+      // connection. The mutation commits first; FX recompute happens afterwards.
+      // The stub honours AbortSignal like native fetch does.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new Error("aborted")))
+          }),
+        ),
+      )
+
+      const started = Date.now()
+      const res = await a.request(`/api/portfolios/${portfolio.id}/transactions`, {
+        method: "POST",
+        headers: h.headers,
+        body: JSON.stringify({ ...BUY_BODY, currency: "EUR", instrumentCurrency: "EUR", cashLeg: true }),
+      })
+      const elapsed = Date.now() - started
+
+      expect(res.status).toBe(201)
+      expect(elapsed).toBeLessThan(2000)
+      const stored = await h.db
+        .select()
+        .from(portfolioTransactions)
+        .where(eq(portfolioTransactions.portfolioId, portfolio.id))
+      expect(stored).toHaveLength(1)
+    } finally {
+      vi.unstubAllGlobals()
+      delete process.env.INSTRUMENTS_URL
+      delete process.env.FX_FETCH_TIMEOUT_MS
+      __resetRecalcQueueForTests()
+      __resetQuoteCachesForTests()
+      clearFxCache()
     }
   })
 
