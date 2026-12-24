@@ -5,7 +5,7 @@ import { createImportRoutes } from "./import.js"
 import { createPortfolioCashRoutes } from "./portfolio-cash.js"
 import { createPublicShareRoutes } from "./portfolios.js"
 import { createCrossPortfolioTransactionsRoute, openPositionsValueByPortfolio } from "./portfolio-transactions.js"
-import { makeHarness, priceOpenPositions } from "./test-utils.js"
+import { makeHarness, priceOpenPositions, insertPositions } from "./test-utils.js"
 import { mockInstrumentsFx, unmockInstrumentsFx } from "../test-fx-mock.js"
 import { __resetRecalcQueueForTests } from "../services/recalc-queue.js"
 import { __resetQuoteCachesForTests } from "../services/quotes.js"
@@ -3142,7 +3142,7 @@ describe("GET /api/portfolios/positions (§83.5)", () => {
     })
     expect(new Set(rows.map((row: { id: string }) => row.id)).size).toBe(2)
 
-    const totals = await openPositionsValueByPortfolio(h.db, "user-1")
+    const totals = await openPositionsValueByPortfolio(h.db, "user-1", null)
     expect(totals.get(broker.id) ?? 0).toBe(0)
     expect(totals.get(pension.id)).toBe(200)
   })
@@ -3182,6 +3182,112 @@ describe("GET /api/portfolios/positions (§83.5)", () => {
     const res = await a.request("/api/portfolios/positions", { headers: h.headers })
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({ positions: [] })
+  })
+})
+
+/**
+ * #180 — `percentOfPortfolio` divided by a mixed-currency sum of raw market
+ * values: a portfolio holding USD + PLN + EUR positions added magnitudes from
+ * three currencies into one denominator, so every weight in it was wrong (the
+ * Holdings weight column and the consolidated table's weight sort inherit it).
+ *
+ * The denominator is now the sum IN THE PORTFOLIO'S BASE CURRENCY — each
+ * position converted out of its own instrument currency, the same conversion
+ * `splitPortfolioValue` applies — and the weight's numerator is converted at
+ * the same rate, so the ratio is currency-consistent. These tests pin both
+ * acceptance criteria: the weights of a seeded multi-currency portfolio sum to
+ * ~100%, and the per-portfolio and consolidated routes agree for the same
+ * membership.
+ */
+describe("#180: percentOfPortfolio denominator is base-currency", () => {
+  // EUR-quoted mock table: 1 EUR = 1.08 USD = 4.3 PLN.
+  const FX_TABLE = { USD: 1.08, PLN: 4.3 }
+
+  it("mixed-currency weights sum to ~100% and both routes agree", async () => {
+    const h = await makeHarness()
+    mockInstrumentsFx({ table: FX_TABLE })
+    try {
+      const a = app(h.db)
+      const portfolio = await (
+        await a.request("/api/portfolios", {
+          method: "POST",
+          headers: h.headers,
+          body: JSON.stringify({ name: "Mixed", currency: "USD" }),
+        })
+      ).json()
+
+      // Seeded multi-currency holdings, each priced in its OWN instrument
+      // currency: 1500 USD, 1000 PLN, 1000 EUR.
+      await insertPositions(h.db, [
+        {
+          userId: h.user.id,
+          symbol: "AAPL",
+          quantity: "10",
+          averageCostBasis: "150",
+          instrumentCurrency: "USD",
+          marketValue: "1500",
+          portfolioId: portfolio.id,
+        },
+        {
+          userId: h.user.id,
+          symbol: "KRU",
+          quantity: "10",
+          averageCostBasis: "100",
+          instrumentCurrency: "PLN",
+          marketValue: "1000",
+          portfolioId: portfolio.id,
+        },
+        {
+          userId: h.user.id,
+          symbol: "SAP",
+          quantity: "5",
+          averageCostBasis: "200",
+          instrumentCurrency: "EUR",
+          marketValue: "1000",
+          portfolioId: portfolio.id,
+        },
+      ])
+
+      // The base-currency denominator: 1500 + 1000×(1.08/4.3) + 1000×1.08.
+      // A raw sum would be 1500 + 1000 + 1000 = 3500 — a number in no currency.
+      const denominator = 1500 + (1000 * 1.08) / 4.3 + 1000 * 1.08
+      const expectedWeight = (nativeValueInBase: number) => (nativeValueInBase / denominator) * 100
+      const expected: Record<string, number> = {
+        AAPL: expectedWeight(1500),
+        KRU: expectedWeight((1000 * 1.08) / 4.3),
+        SAP: expectedWeight(1000 * 1.08),
+      }
+
+      // The denominator helper itself, directly: the sum in base currency.
+      const totals = await openPositionsValueByPortfolio(h.db, h.user.id, null)
+      expect(totals.get(portfolio.id)).toBeCloseTo(denominator, 6)
+
+      // Per-portfolio route.
+      const perPortfolio = await (
+        await a.request(`/api/portfolios/${portfolio.id}/positions`, { headers: h.headers })
+      ).json()
+      expect(perPortfolio).toHaveLength(3)
+      for (const row of perPortfolio as Array<{ symbol: string; percentOfPortfolio: number }>) {
+        expect(row.percentOfPortfolio).toBeCloseTo(expected[row.symbol], 1)
+      }
+      const perPortfolioSum = (perPortfolio as Array<{ percentOfPortfolio: number }>).reduce(
+        (sum, row) => sum + row.percentOfPortfolio,
+        0,
+      )
+      expect(perPortfolioSum).toBeCloseTo(100, 1)
+
+      // Consolidated route — same membership, same weights (§83.5: the two must
+      // not mean different things by the same field).
+      const consolidated = await (
+        await a.request("/api/portfolios/positions", { headers: h.headers })
+      ).json()
+      expect(consolidated.positions).toHaveLength(3)
+      for (const row of consolidated.positions as Array<{ symbol: string; percentOfPortfolio: number }>) {
+        expect(row.percentOfPortfolio).toBeCloseTo(expected[row.symbol], 1)
+      }
+    } finally {
+      unmockInstrumentsFx()
+    }
   })
 })
 

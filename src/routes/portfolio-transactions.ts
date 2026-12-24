@@ -488,6 +488,18 @@ export function positionWire(
     return rate != null ? round2(nativeValue * rate) : null
   }
 
+  // #180 — the weight's numerator: this position's value converted into the
+  // portfolio BASE at the same rate the denominator
+  // (`openPositionsValue` / `openPositionsValueByPortfolio`) sums with, so the
+  // ratio is currency-consistent and the weights of a mixed-currency portfolio
+  // sum to ~100%. Unrounded here — the percent rounds once, below. The wire's
+  // `marketValue` field itself stays instrument-native; `convertedMarketValue`
+  // is the display value. An unresolvable pair leaves the weight null rather
+  // than dividing a native magnitude by a converted total (§66.2 — a number we
+  // do not have is rendered unresolved, never invented).
+  const baseRate = instrCcy === portfolio.baseCurrency ? 1 : (fxRates.get(instrCcy.toUpperCase()) ?? null)
+  const weightNumerator = mv != null && baseRate != null ? mv * baseRate : null
+
   const derivativeMetadata = {
     direction: serializePositionDirection(p.direction),
     optionType: serializePositionOptionType(p.optionType),
@@ -528,7 +540,8 @@ export function positionWire(
     marketValue: mv,
     unrealizedGainLoss: ugl,
     percentageChange: pct != null ? round2(pct) : null,
-    percentOfPortfolio: mv != null && totalValue > 0 ? round2((mv / totalValue) * 100) : null,
+    percentOfPortfolio:
+      weightNumerator != null && totalValue > 0 ? round2((weightNumerator / totalValue) * 100) : null,
     dayChange: p.dayChange != null ? Number(p.dayChange) : null,
     dayChangePercent: p.dayChangePercent != null ? Number(p.dayChangePercent) : null,
     preMarketPrice: null,
@@ -566,25 +579,65 @@ function serializePositionOptionType(value: string | null): PositionDerivativeMe
  * Same fallback as `openPositionsValue` (`quantity × averageCostBasis` when
  * `marketValue` is null) on purpose: a different denominator here would make
  * `percentOfPortfolio` mean something else on the aggregate list.
+ *
+ * #180 — the sum is in each portfolio's OWN base currency: every position is
+ * converted out of its instrument currency before it is added. A raw
+ * cross-currency sum is a number in no currency (§66.3 — the lesson the
+ * allocation route already learned), and every weight derived from it was
+ * wrong. `authToken` is the caller's credential for the instruments FX call;
+ * an unresolvable pair degrades 1:1 (the read path's documented table-miss
+ * behavior) rather than failing the list.
  */
 export async function openPositionsValueByPortfolio(
   db: DB,
   userId: string,
+  authToken: string | null,
 ): Promise<Map<string, number>> {
   const rows = await db
-    .select({ portfolioId: positionPortfolios.portfolioId, marketValue: positions.marketValue, quantity: positions.quantity, averageCostBasis: positions.averageCostBasis })
+    .select({
+      portfolioId: positionPortfolios.portfolioId,
+      baseCurrency: portfolios.baseCurrency,
+      instrumentCurrency: positions.instrumentCurrency,
+      marketValue: positions.marketValue,
+      quantity: positions.quantity,
+      averageCostBasis: positions.averageCostBasis,
+    })
     .from(positions)
     .innerJoin(positionPortfolios, eq(positionPortfolios.positionId, positions.id))
+    .innerJoin(portfolios, eq(portfolios.id, positionPortfolios.portfolioId))
     .where(and(eq(positions.userId, userId), eq(positions.isOpen, true)))
   const totals = new Map<string, number>()
+  // One converter per DISTINCT base — `fxTo` resolves INTO a single target, and
+  // a row must be converted at its OWN portfolio's base or its contribution
+  // answers a question nobody asked (the same rule §83.5 applies to `converted*`).
+  const converters = new Map<string, (from: string, amount?: number) => Promise<number>>()
   for (const p of rows) {
-    const v = p.marketValue != null ? Number(p.marketValue) : Number(p.quantity) * Number(p.averageCostBasis)
-    totals.set(p.portfolioId, (totals.get(p.portfolioId) ?? 0) + v)
+    const base = (p.baseCurrency ?? "USD").toUpperCase()
+    let toBase = converters.get(base)
+    if (!toBase) {
+      toBase = await fxTo(authToken, base, new Map())
+      converters.set(base, toBase)
+    }
+    const raw = p.marketValue != null ? Number(p.marketValue) : Number(p.quantity) * Number(p.averageCostBasis)
+    const contrib = await toBase(p.instrumentCurrency ?? base, raw)
+    totals.set(p.portfolioId, (totals.get(p.portfolioId) ?? 0) + contrib)
   }
   return totals
 }
 
-async function openPositionsValue(db: DB, userId: string, portfolioId: string) {
+/**
+ * #180 — the per-portfolio twin of `openPositionsValueByPortfolio`: the same
+ * base-currency sum, for the one portfolio this route is scoped to. The two
+ * MUST agree or `percentOfPortfolio` means something different on the
+ * per-portfolio tab than on the consolidated list (§83.5).
+ */
+async function openPositionsValue(
+  db: DB,
+  userId: string,
+  portfolioId: string,
+  authToken: string | null,
+  baseCurrency: string,
+) {
   const rows = await db
     .select()
     .from(positions)
@@ -595,10 +648,13 @@ async function openPositionsValue(db: DB, userId: string, portfolioId: string) {
         eq(positions.isOpen, true),
       ),
     )
-  return rows.reduce(
-    (sum, p) => sum + (p.marketValue != null ? Number(p.marketValue) : Number(p.quantity) * Number(p.averageCostBasis)),
-    0,
-  )
+  const toBase = await fxTo(authToken, baseCurrency, new Map())
+  let sum = 0
+  for (const p of rows) {
+    const raw = p.marketValue != null ? Number(p.marketValue) : Number(p.quantity) * Number(p.averageCostBasis)
+    sum += await toBase(p.instrumentCurrency ?? baseCurrency, raw)
+  }
+  return sum
 }
 
 export function createTransactionRoutes(db?: DB) {
@@ -1225,7 +1281,13 @@ export function createTransactionRoutes(db?: DB) {
       .where(eq(positions.id, positionId))
     if (!updated) return c.json({ error: "NotFound", message: "Position not found" }, 404)
 
-    const totalValue = await openPositionsValue(database, identity.id, portfolioId)
+    const totalValue = await openPositionsValue(
+      database,
+      identity.id,
+      portfolioId,
+      c.req.header("Authorization") ?? null,
+      portfolio.baseCurrency,
+    )
     const fxRates = await resolveRates(c.req.header("Authorization") ?? "", portfolio.baseCurrency, [updated.instrumentCurrency])
     const realizedByMembership = await realizedGainLossByMembership(database, identity.id, [portfolioId])
     return c.json(
@@ -1611,7 +1673,13 @@ export function createTransactionRoutes(db?: DB) {
       .select()
       .from(positions)
       .where(eq(positions.id, result.position.id))
-    const totalValue = await openPositionsValue(database, identity.id, portfolioId)
+    const totalValue = await openPositionsValue(
+      database,
+      identity.id,
+      portfolioId,
+      c.req.header("Authorization") ?? null,
+      portfolio.baseCurrency,
+    )
     const fxRates = await resolveRates(c.req.header("Authorization") ?? "", portfolio.baseCurrency, [fresh.instrumentCurrency])
     const realizedByMembership = await realizedGainLossByMembership(database, identity.id, [portfolioId])
 
@@ -1653,7 +1721,13 @@ export function createTransactionRoutes(db?: DB) {
       posRows.map((position) => ({ position, portfolioId })),
     )
 
-    const totalValue = await openPositionsValue(database, identity.id, portfolioId)
+    const totalValue = await openPositionsValue(
+      database,
+      identity.id,
+      portfolioId,
+      c.req.header("Authorization") ?? null,
+      portfolio.baseCurrency,
+    )
     const realizedByMembership = await realizedGainLossByMembership(database, identity.id, [portfolioId])
     const labelMap = await labelsForPositions(
       database,
