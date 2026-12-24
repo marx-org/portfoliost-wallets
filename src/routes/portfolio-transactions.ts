@@ -768,8 +768,6 @@ export function createTransactionRoutes(db?: DB) {
         cashLeg = cash
       }
 
-      await recomputePortfolioTotals(tx, c.req.header("Authorization") ?? null, identity.id, portfolioId)
-
       // resolveFeeFx already resolved both denominations from the fee's own rate
       // to the base currency. Recomputing here from `body.fees` is what multiplied
       // a PLN fee by the trade rate (#41).
@@ -800,6 +798,11 @@ export function createTransactionRoutes(db?: DB) {
     if ("error" in result) {
       return c.json({ error: "ValidationError", message: result.error }, 422)
     }
+
+    // FX resolution happens after the mutation transaction commits. Never await
+    // instruments inside an open transaction: a stalled fetch would pin a pool
+    // connection in `idle in transaction` and block every later request (#174).
+    await recomputePortfolioTotals(database, c.req.header("Authorization") ?? null, identity.id, portfolioId)
 
     notifyTransactionsChanged(database, portfolioId, c.req.header("Authorization") ?? "")
     return c.json(
@@ -893,10 +896,6 @@ export function createTransactionRoutes(db?: DB) {
           industry: srcPosition?.industry ?? null,
           country: srcPosition?.country ?? null,
         })
-        // Both sides' capital basis changes: the sender loses the cost of what
-        // left, the receiver gains the cost of what arrived (#37).
-        await recomputePortfolioTotals(tx, authToken || null, identity.id, portfolioId)
-        await recomputePortfolioTotals(tx, authToken || null, identity.id, target.id)
         return group
       } catch (err) {
         if (err instanceof TransferError) return { error: err }
@@ -907,6 +906,11 @@ export function createTransactionRoutes(db?: DB) {
     if ("error" in result) {
       return c.json({ error: "ValidationError", code: result.error.code, message: result.error.message }, 422)
     }
+
+    // Both sides' capital basis changes after the atomic transfer commits; FX is
+    // resolved outside the transaction so a stalled fetch cannot pin a connection (#174).
+    await recomputePortfolioTotals(database, authToken || null, identity.id, portfolioId)
+    await recomputePortfolioTotals(database, authToken || null, identity.id, target.id)
 
     notifyTransactionsChanged(database, portfolioId, authToken)
     notifyTransactionsChanged(database, target.id, authToken)
@@ -1021,8 +1025,6 @@ export function createTransactionRoutes(db?: DB) {
         .where(eq(portfolioTransactions.id, txId))
         .returning()
 
-      await recomputePortfolioTotals(tx, c.req.header("Authorization") ?? null, identity.id, portfolioId)
-
       return {
         ...updated,
         quantity,
@@ -1039,6 +1041,8 @@ export function createTransactionRoutes(db?: DB) {
         convertedFees: round2(fx.feeInBase),
       }
     })
+
+    await recomputePortfolioTotals(database, c.req.header("Authorization") ?? null, identity.id, portfolioId)
 
     notifyTransactionsChanged(database, portfolioId, c.req.header("Authorization") ?? "")
     return c.json(result)
@@ -1130,9 +1134,9 @@ export function createTransactionRoutes(db?: DB) {
       await tx
         .delete(portfolioTransactions)
         .where(eq(portfolioTransactions.id, txId))
-
-      await recomputePortfolioTotals(tx, c.req.header("Authorization") ?? null, identity.id, portfolioId)
     })
+
+    await recomputePortfolioTotals(database, c.req.header("Authorization") ?? null, identity.id, portfolioId)
 
     notifyTransactionsChanged(database, portfolioId, c.req.header("Authorization") ?? "")
     return c.body(null, 204)
@@ -1274,8 +1278,9 @@ export function createTransactionRoutes(db?: DB) {
           ),
         )
       await tx.delete(positions).where(eq(positions.id, positionId))
-      await recomputePortfolioTotals(tx, c.req.header("Authorization") ?? null, identity.id, portfolioId)
     })
+
+    await recomputePortfolioTotals(database, c.req.header("Authorization") ?? null, identity.id, portfolioId)
 
     notifyTransactionsChanged(database, portfolioId, c.req.header("Authorization") ?? "")
     return c.json(positionWire(closed, portfolio, 0, await resolveRates(c.req.header("Authorization") ?? "", portfolio.baseCurrency, [closed.instrumentCurrency])))
@@ -1580,8 +1585,6 @@ export function createTransactionRoutes(db?: DB) {
           .returning()
         cashLeg = cash
       }
-
-      await recomputePortfolioTotals(tx, c.req.header("Authorization") ?? null, identity.id, portfolioId)
 
       return { transaction: inserted, position, cashLeg }
     })
